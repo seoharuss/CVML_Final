@@ -326,7 +326,7 @@ class TrackingTest(SandboxTest):
         portable = self.root / "portable"
         shutil.copytree(ROOT, portable,
                         ignore=shutil.ignore_patterns(".venv", "__pycache__", ".preparation.lock",
-                                                      "data", "cache", "runs", "exports"))
+                                                      "data", "cache", "runs", "exports", "tokens", "slurm_log"))
         # The folder copy contains all code/config, but no project-parent files.
         unrelated = self.root / "unrelated"
         unrelated.mkdir()

@@ -4,38 +4,41 @@
 
 ## 1. 현재 서버에서 실행
 
-기존 Conda **`r-self2`** 환경을 사용한다. 새로운 `.venv`를 만들거나 기존 환경의 패키지를 자동 설치·다운그레이드하지 않는다. Python 3.10~3.12가 필요하며 현재 환경은 Python 3.12다. 데이터·모델·결과는 NAS의 이 폴더에 저장한다. 여유 디스크는 20GB 이상을 권장하며 실제 용량은 doctor 기록에서 확인한다.
+기존 Conda **`r-self2`** 환경을 사용한다. 새로운 `.venv`를 만들거나 패키지를 자동 설치·다운그레이드하지 않는다. Python 3.10~3.12가 필요하며 현재 환경은 Python 3.12다. 데이터·모델·결과는 NAS의 이 폴더에 저장한다. 여유 디스크는 20GB 이상을 권장하며 실제 용량은 doctor 기록에서 확인한다.
 
 ```bash
 conda activate r-self2
 cd /home/nas_main/youngwoo/home/inki/cvml/CVML_Final/experiment
-bash scripts/setup_env.sh
-bash slurm_script/submit.sh all
+mkdir -p slurm_log
+sbatch slurm_script/submit.sh
 ```
 
-`setup_env.sh`는 활성 Conda 환경과 패키지 버전을 검사하고 `pip freeze`를 기록한다. 설치 명령이 아니다. 기존 환경과 `configs/server.json`의 `environment`가 다르면 중지한다. 현재 서버에서 관측한 버전을 설정과 `requirements/`에 보존했다.
+`slurm_script/submit.sh`는 **`#SBATCH` 헤더가 있는 단일 작업스크립트**다. 상단에서 GPU·CPU·메모리·시간·작업 위치·로그 경로를 수정한다. 본문 상단에는 프로젝트 경로와 Conda 경로·환경 이름이 있다. 다른 서버나 위치로 복사했다면 이 경로들을 함께 수정한다.
 
-`submit.sh all`은 아래 두 작업을 **각각 독립된 sbatch**로 제출한다. GPU 작업은 CPU 작업이 성공해야 시작한다(`afterok`). 실행 스크립트는 모두 `slurm_script/`에 있고, 로그인 노드에서 데이터 검증이나 GPU 연산을 직접 실행하지 않는다.
+| 상단 설정 | 초기값 |
+|---|---|
+| GPU | `--gres=gpu:1` |
+| CPU | `--cpus-per-gpu=8` |
+| 메모리 | `--mem=16G` |
+| 시간 상한 | `--time=04:00:00` |
+| QoS | `--qos=own` |
 
-| 작업 | 자원과 최초 시간 상한 | 실행 내용 |
-|---|---|---|
-| `prepare_assets.sbatch` | CPU 4 / RAM 16GB / 1시간 / GPU 없음 | 환경 기록 → 데이터 다운로드·검증·분할 → 모델 다운로드 |
-| `smoke_model.sbatch` | GPU 1 / CPU 8 / RAM 16GB / 15분 | CUDA 연산 검사 → 고정 DINO 합성 입력 forward |
+이 한 작업에서 **환경 확인 → CUDA 연산 검사 → 데이터 준비 → 모델 준비 → 합성 입력 forward → 결과 내보내기**를 순서대로 실행한다. 중간 단계가 실패하면 이후 준비·점검 단계는 실행하지 않고 종료된 실행 기록을 내보낸다. GPU 한 장은 준비 작업 전체 시간 동안 할당된다. 시간·메모리는 초기 준비용 상한이며 첫 실행에서 실제 소요량을 확인한 뒤 조정한다.
 
-시간·메모리는 초기 준비 작업용 상한이다. 첫 실행에서 실제 소요량을 확인하고 다음 실행에 조정한다. 두 작업 모두 `--qos=own`을 명시하며 노드를 지정하지 않는다. Slurm이 배정한 GPU를 작업 안에서 `cuda:0`으로 사용하고 `CUDA_VISIBLE_DEVICES`는 변경하지 않는다. `--export=NONE`으로 제출하고 작업 안에서 전달받은 NAS 경로의 `r-self2`를 활성화한다. 현재 코드는 eager PyTorch이며 `torch.compile`이나 런타임 CUDA 빌드를 사용하지 않는다.
+작업 안에서 `r-self2`를 자동 활성화하므로 제출 셸에서 다른 환경이 사용되더라도 worker의 Python은 `r-self2`다. `--export=NONE`을 명시하고 Slurm이 노출한 GPU를 `cuda:0`으로 사용한다. `CUDA_VISIBLE_DEVICES`는 변경하지 않는다. 현재 코드는 eager PyTorch이며 `torch.compile`이나 런타임 CUDA 빌드를 사용하지 않는다.
 
-표준 출력·오류는 `slurm_log/<job-name>-<job-id>.out`과 `.err`에 남는다. 이 폴더 전체는 `.gitignore`로 제외한다. 제출 도우미가 **제출 전에** 로그 폴더를 생성하므로 clone 직후에도 사용할 수 있다. 각 작업은 정상 종료 또는 Python 단계 실패 후 종료된 실행 기록을 `exports/`로 묶으며, 실패 상태는 그대로 유지한다.
+표준 출력·오류는 `slurm_log/<job-name>-<job-id>.out`과 `.err`에 남는다. 로그 파일은 스크립트 시작 전에 Slurm이 열기 때문에 **첫 제출 전에 `slurm_log/`를 만들어야 한다.** 이 폴더와 `tokens/`는 Git에서 제외한다.
 
 ```bash
-# 준비 작업만 제출
-bash slurm_script/submit.sh assets
-# 데이터·모델 준비가 이미 성공한 경우 GPU 점검만 제출
-bash slurm_script/submit.sh smoke
-# 경로 등 서버별 설정을 분리할 경우
-bash slurm_script/submit.sh all configs/server.local.json
+# 서버별 설정 파일로 직접 제출
+sbatch slurm_script/submit.sh configs/server.local.json
+# 로그 폴더 생성까지 포함하는 기존 도우미
+bash scripts/prepare_server.sh
 ```
 
-기존 `bash scripts/prepare_server.sh`도 위 두 작업을 제출하는 도우미로 동작한다. 설정 파일의 상대경로는 항상 `experiment/` 기준이다. 다른 경로에서 제출 도우미를 호출해도 작업 위치와 로그 경로가 고정된다. 같은 복사본에서 준비 작업을 동시에 제출하면 단계별 잠금 때문에 실패할 수 있으므로 중복 제출하지 않는다.
+`bash scripts/setup_env.sh`는 활성 `r-self2` 환경의 패키지 버전을 검사하고 `pip freeze`를 기록하는 선택적 사전 점검이다. 같은 점검이 배치 작업의 첫 단계에도 포함되며 설치 명령은 실행하지 않는다. 현재 환경과 `configs/server.json`의 `environment`가 다르면 중지한다.
+
+설정 파일의 상대경로는 항상 `experiment/` 기준이다. 로그인 노드에서 배치 스크립트를 `bash`로 직접 실행하면 중단하도록 했다. 같은 복사본에서 준비 작업을 동시에 제출하면 단계별 잠금 때문에 실패할 수 있으므로 중복 제출하지 않는다.
 
 현재는 학습·정확도 평가가 구현되어 있지 않으므로 위 작업으로 얻는 결과는 **서버 준비와 GPU forward 성공 여부**다.
 
@@ -46,7 +49,7 @@ experiment/
 ├── run.py                   # 어느 현재 디렉토리에서도 실행 가능한 진입점
 ├── cvml/                    # 준비·검증·기록·내보내기 코드
 ├── scripts/                 # 환경 확인과 Slurm 제출 도우미
-├── slurm_script/            # sbatch·제출·환경 활성화 스크립트 (Git 추적)
+├── slurm_script/submit.sh    # 상단 #SBATCH 설정으로 직접 제출하는 단일 작업스크립트
 ├── slurm_log/               # Slurm stdout/stderr (Git 제외)
 ├── configs/server.json      # 경로·분할·모델 설정
 ├── requirements/            # 고정 패키지 버전
@@ -77,7 +80,7 @@ experiment/
 
 ## 3. 단계별 명령과 성공 기준
 
-다음은 sbatch 내부에서 사용하는 명령이다. 실제 실행은 위 제출 도우미를 사용한다.
+다음은 sbatch 내부에서 사용하는 명령이다. 실제 실행은 위 작업스크립트를 sbatch로 제출한다.
 
 ```bash
 python run.py doctor --require-cuda

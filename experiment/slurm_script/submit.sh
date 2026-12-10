@@ -1,57 +1,75 @@
-#!/usr/bin/env bash
+#!/bin/bash
+#SBATCH --job-name=cvml-prepare
+#SBATCH --qos=own
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-gpu=8
+#SBATCH --mem=16G
+#SBATCH --time=04:00:00
+#SBATCH --export=NONE
+#SBATCH --chdir=/home/nas_main/youngwoo/home/inki/cvml/CVML_Final/experiment
+#SBATCH --output=/home/nas_main/youngwoo/home/inki/cvml/CVML_Final/experiment/slurm_log/%x-%j.out
+#SBATCH --error=/home/nas_main/youngwoo/home/inki/cvml/CVML_Final/experiment/slurm_log/%x-%j.err
+
 set -euo pipefail
 
-experiment_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-experiment_stage="${1:-all}"
-if [[ "$experiment_stage" == --help || "$experiment_stage" == -h ]]; then
-  echo 'Usage: bash slurm_script/submit.sh [all|assets|smoke] [configs/server.json]'
-  exit 0
+# Server paths and experiment configuration.
+EXPERIMENT_DIR="/home/nas_main/youngwoo/home/inki/cvml/CVML_Final/experiment"
+CONDA_BASE="/home/nas_main/youngwoo/.miniconda3"
+CONDA_ENV="r-self2"
+CONFIG_PATH="${1:-configs/server.json}"
+
+if [[ -z "${SLURM_JOB_ID:-}" ]]; then
+  echo 'sbatch slurm_script/submit.sh [configs/server.json]로 제출하세요.' >&2
+  exit 2
 fi
-if [[ "$#" -gt 2 || ! "$experiment_stage" =~ ^(all|assets|smoke)$ ]]; then
-  echo 'Usage: bash slurm_script/submit.sh [all|assets|smoke] [configs/server.json]' >&2
+if [[ "$#" -gt 1 ]]; then
+  echo '설정 파일 경로 하나만 전달하세요.' >&2
   exit 2
 fi
 
-source "$experiment_dir/slurm_script/common.sh"
-cvml_activate_environment "${CONDA_PREFIX:-}"
-experiment_prefix="$CONDA_PREFIX"
-experiment_config="${2:-configs/server.json}"
-if [[ "$experiment_config" != /* ]]; then
-  experiment_config="$experiment_dir/$experiment_config"
+cd -- "$EXPERIMENT_DIR"
+if [[ "$CONFIG_PATH" != /* ]]; then
+  CONFIG_PATH="$EXPERIMENT_DIR/$CONFIG_PATH"
 fi
-if [[ ! -f "$experiment_config" ]]; then
-  echo "설정 파일 없음: $experiment_config" >&2
+if [[ ! -f "$CONFIG_PATH" ]]; then
+  echo "설정 파일 없음: $CONFIG_PATH" >&2
   exit 1
 fi
-# Slurm opens these files before the batch script starts.
-mkdir -p -- "$experiment_dir/slurm_log"
 
-cvml_submit() {
-  local cvml_script="$1"
-  local cvml_dependency="${2:-}"
-  local cvml_options=(--parsable --export=NONE --chdir="$experiment_dir"
-    --output="$experiment_dir/slurm_log/%x-%j.out"
-    --error="$experiment_dir/slurm_log/%x-%j.err")
-  if [[ -n "$cvml_dependency" ]]; then
-    cvml_options+=(--dependency="afterok:$cvml_dependency" --kill-on-invalid-dep=yes)
+# Activate r-self2 inside the worker, independently of the submission shell.
+unset PYTHONPATH VIRTUAL_ENV
+# Conda's CUDA activation hooks reference unset variables under bash -u.
+set +u
+source "$CONDA_BASE/etc/profile.d/conda.sh"
+CONDA_NO_PLUGINS=true conda activate "$CONDA_BASE/envs/$CONDA_ENV"
+set -u
+
+export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_GPU:-1}"
+export MKL_NUM_THREADS="$OMP_NUM_THREADS"
+export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS"
+
+printf 'Slurm job: %s\nConda: %s\nPython: %s\nConfig: %s\n' \
+  "$SLURM_JOB_ID" "$CONDA_PREFIX" "$(command -v python)" "$CONFIG_PATH"
+
+export_results() {
+  local status="$?"
+  trap - EXIT
+  if ! python run.py --config "$CONFIG_PATH" export --all; then
+    echo '내보내기 실패: runs/와 slurm_log/에서 원본 기록을 확인하세요.' >&2
+    if [[ "$status" -eq 0 ]]; then
+      status=1
+    fi
   fi
-  local cvml_job_id
-  cvml_job_id="$(sbatch "${cvml_options[@]}" "$experiment_dir/slurm_script/$cvml_script" \
-    "$experiment_dir" "$experiment_prefix" "$experiment_config")"
-  cvml_job_id="${cvml_job_id%%;*}"
-  if [[ ! "$cvml_job_id" =~ ^[0-9]+$ ]]; then
-    echo "sbatch 응답에서 job ID를 확인할 수 없습니다: $cvml_job_id" >&2
-    return 1
-  fi
-  printf '%s\n' "$cvml_job_id"
+  exit "$status"
 }
+trap export_results EXIT
 
-if [[ "$experiment_stage" == assets || "$experiment_stage" == all ]]; then
-  experiment_assets_job="$(cvml_submit prepare_assets.sbatch)"
-  printf 'CPU 준비 job: %s\n' "$experiment_assets_job"
-fi
-if [[ "$experiment_stage" == smoke || "$experiment_stage" == all ]]; then
-  experiment_smoke_job="$(cvml_submit smoke_model.sbatch "${experiment_assets_job:-}")"
-  printf 'GPU 1장 점검 job: %s\n' "$experiment_smoke_job"
-fi
-printf 'Slurm 로그: %s/slurm_log/\n' "$experiment_dir"
+# One preparation job: environment -> CUDA -> data -> model -> forward.
+python run.py --config "$CONFIG_PATH" setup
+python run.py --config "$CONFIG_PATH" doctor --require-cuda
+python run.py --config "$CONFIG_PATH" prepare-data
+python run.py --config "$CONFIG_PATH" prepare-model
+python run.py --config "$CONFIG_PATH" smoke-model --device cuda:0
