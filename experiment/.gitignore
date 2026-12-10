@@ -17,3 +17,4 @@ runs/*
 exports/*
 !exports/.gitkeep
 slurm_log/
+tokens/
