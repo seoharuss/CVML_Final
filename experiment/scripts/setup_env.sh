@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 experiment_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-bootstrap_python="${1:-python3.11}"
-exec "$bootstrap_python" "$experiment_dir/run.py" setup --python "$bootstrap_python"
+source "$experiment_dir/slurm_script/common.sh"
+cvml_activate_environment "${CONDA_PREFIX:-}"
+exec python "$experiment_dir/run.py" --config "${1:-configs/server.json}" setup

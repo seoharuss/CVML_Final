@@ -25,8 +25,7 @@ def parser():
     p = argparse.ArgumentParser(description="고정 DINO / Pet / DTD 서버 준비 및 실행 기록")
     p.add_argument("--config", default="configs/server.json", help="experiment 기준 설정 경로")
     sub = p.add_subparsers(dest="stage", required=True)
-    setup = sub.add_parser("setup", help="Linux 서버의 프로젝트 전용 .venv 설치")
-    setup.add_argument("--python", default="python3.11", help="Python 3.10~3.12 실행 파일")
+    sub.add_parser("setup", help="기존 Conda 환경 버전 확인·기록 (패키지 설치 없음)")
     doctor = sub.add_parser("doctor", help="패키지 및 실제 CUDA 연산 점검")
     doctor.add_argument("--require-cuda", action="store_true")
     data = sub.add_parser("prepare-data", help="데이터 다운로드·검증·고정 source 분할")
@@ -62,10 +61,10 @@ def main(argv=None):
                 with run.capture():
                     if args.stage == "setup":
                         from .environment import setup_environment
-                        setup_environment(run, args.python)
+                        setup_environment(config, run)
                     elif args.stage == "doctor":
                         from .environment import doctor
-                        doctor(run, args.require_cuda)
+                        doctor(config, run, args.require_cuda)
                     elif args.stage == "prepare-data":
                         from .data import prepare_data
                         prepare_data(config, run, args.offline)

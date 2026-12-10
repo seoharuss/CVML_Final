@@ -23,6 +23,12 @@ def utc_now():
 def basic_environment():
     return {"python": sys.version, "executable": sys.executable,
             "platform": platform.platform(), "machine": platform.machine(),
+            "conda_prefix": os.environ.get("CONDA_PREFIX"),
+            "conda_default_env": os.environ.get("CONDA_DEFAULT_ENV"),
+            "slurm": {name: os.environ[name] for name in
+                      ("SLURM_JOB_ID", "SLURM_JOB_NAME", "SLURM_JOB_QOS", "SLURM_JOB_PARTITION",
+                       "SLURM_CPUS_PER_TASK", "SLURM_CPUS_PER_GPU", "SLURM_MEM_PER_NODE",
+                       "SLURM_JOB_GPUS", "SLURM_JOB_NODELIST") if name in os.environ},
             "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
             "packages": dict(sorted((d.metadata["Name"], d.version)
                                     for d in importlib.metadata.distributions()

@@ -61,7 +61,7 @@ def load_config(path):
 
 def code_files():
     files = [ROOT / "run.py", ROOT / "README.md", ROOT / "PROTOCOL.md"]
-    for folder in ("cvml", "scripts", "requirements", "configs", "tests"):
+    for folder in ("cvml", "scripts", "slurm_script", "requirements", "configs", "tests"):
         files.extend(p for p in (ROOT / folder).rglob("*") if p.is_file()
                      and "__pycache__" not in p.parts and p.suffix != ".pyc")
     return sorted(p for p in files if p.is_file())

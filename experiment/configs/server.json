@@ -6,6 +6,16 @@
     "runs": "runs",
     "exports": "exports"
   },
+  "environment": {
+    "conda_env": "r-self2",
+    "cuda_runtime": "13.0",
+    "packages": {
+      "torch": "2.14.0+cu130",
+      "torchvision": "0.29.0+cu130",
+      "numpy": "2.3.5",
+      "Pillow": "13.0.0"
+    }
+  },
   "data": {
     "pet_root": "data/datasets/oxford_iiit_pet",
     "dtd_root": "data/datasets/dtd",

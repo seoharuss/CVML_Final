@@ -1,25 +1,43 @@
-# CVML 실험 — 서버 준비
+# CVML 실험 — B200 1장 서버 준비
 
-**`experiment/`만 서버로 복사하면 사용할 수 있는 독립 실행 폴더다.** 현재는 환경 설치, 데이터 검증·분할, DINOv2 준비, GPU forward 점검과 실행 기록 반환을 제공한다. 학습·특징 추출·정확도 평가는 아직 구현하지 않았다. 연구 조건은 [PROTOCOL.md](PROTOCOL.md)에 보존했다.
+**`experiment/`만 서버로 복사하면 사용할 수 있는 독립 실행 폴더다.** 현재는 기존 Conda 환경 확인, 데이터 검증·분할, DINOv2 준비, GPU forward 점검과 실행 기록 반환을 제공한다. 학습·특징 추출·정확도 평가는 아직 구현하지 않았다. 연구 조건은 [PROTOCOL.md](PROTOCOL.md)에 보존했다.
 
-## 1. 서버에서 실행
+## 1. 현재 서버에서 실행
 
-Linux NVIDIA 서버와 Python 3.10~3.12가 필요하며 **Python 3.11을 권장**한다. 시스템 드라이버는 서버의 기존 설정을 사용한다. 관리자 권한·OpenAI API key·ResearchStudio가 필요하지 않다. `.venv`와 CUDA wheel을 포함해 여유 디스크 20GB 이상을 권장한다. 실제 여유 용량은 doctor 기록에서 확인한다.
-
-서버에서 저장소를 clone한 뒤 다음 명령을 실행한다. 오래 걸리는 다운로드는 서버의 `tmux` 세션 안에서 실행하면 접속이 끊겨도 유지할 수 있다.
+기존 Conda **`r-self2`** 환경을 사용한다. 새로운 `.venv`를 만들거나 기존 환경의 패키지를 자동 설치·다운그레이드하지 않는다. Python 3.10~3.12가 필요하며 현재 환경은 Python 3.12다. 데이터·모델·결과는 NAS의 이 폴더에 저장한다. 여유 디스크는 20GB 이상을 권장하며 실제 용량은 doctor 기록에서 확인한다.
 
 ```bash
-git clone https://github.com/seoharuss/CVML_Final.git
-cd CVML_Final/experiment
-bash scripts/setup_env.sh python3.11
-CUDA_VISIBLE_DEVICES=0 bash scripts/prepare_server.sh
+conda activate r-self2
+cd /home/nas_main/youngwoo/home/inki/cvml/CVML_Final/experiment
+bash scripts/setup_env.sh
+bash slurm_script/submit.sh all
 ```
 
-`prepare_server.sh`는 **GPU 점검 → 데이터 준비 → 모델 준비 → 합성 입력 forward → 결과 내보내기** 순서로 실행한다. 실패하면 다음 단계로 넘어가지 않는다. 이미 정상 설치·다운로드한 파일은 검증 후 재사용한다. 서버의 GPU 할당 번호에 맞게 `CUDA_VISIBLE_DEVICES`를 설정한다. 스케줄러를 사용한다면 먼저 GPU를 할당받은 세션에서 실행한다.
+`setup_env.sh`는 활성 Conda 환경과 패키지 버전을 검사하고 `pip freeze`를 기록한다. 설치 명령이 아니다. 기존 환경과 `configs/server.json`의 `environment`가 다르면 중지한다. 현재 서버에서 관측한 버전을 설정과 `requirements/`에 보존했다.
 
-Python 실행 파일 이름이 다르면 `python3.10` 또는 `python3.12`를 첫 번째 명령의 인자로 지정할 수 있다. 설치 스크립트는 프로젝트의 `.venv`만 사용하며 시스템 Python에 패키지를 설치하지 않는다.
+`submit.sh all`은 아래 두 작업을 **각각 독립된 sbatch**로 제출한다. GPU 작업은 CPU 작업이 성공해야 시작한다(`afterok`). 실행 스크립트는 모두 `slurm_script/`에 있고, 로그인 노드에서 데이터 검증이나 GPU 연산을 직접 실행하지 않는다.
 
-서버마다 경로를 조정하려면 `configs/server.json`을 Git에서 제외된 `configs/server.local.json`으로 복사해 수정하고 `bash scripts/prepare_server.sh configs/server.local.json`으로 실행한다. 코드 갱신은 저장소에서 `git pull --ff-only`를 사용한다. 데이터·모델 캐시·가상환경·실행 결과·로컬 검증 로그는 Git에서 제외하므로 서버에 남아 있다. 결과 전달은 아래 `export` 절차를 사용한다.
+| 작업 | 자원과 최초 시간 상한 | 실행 내용 |
+|---|---|---|
+| `prepare_assets.sbatch` | CPU 4 / RAM 16GB / 1시간 / GPU 없음 | 환경 기록 → 데이터 다운로드·검증·분할 → 모델 다운로드 |
+| `smoke_model.sbatch` | GPU 1 / CPU 8 / RAM 16GB / 15분 | CUDA 연산 검사 → 고정 DINO 합성 입력 forward |
+
+시간·메모리는 초기 준비 작업용 상한이다. 첫 실행에서 실제 소요량을 확인하고 다음 실행에 조정한다. 두 작업 모두 `--qos=own`을 명시하며 노드를 지정하지 않는다. Slurm이 배정한 GPU를 작업 안에서 `cuda:0`으로 사용하고 `CUDA_VISIBLE_DEVICES`는 변경하지 않는다. `--export=NONE`으로 제출하고 작업 안에서 전달받은 NAS 경로의 `r-self2`를 활성화한다. 현재 코드는 eager PyTorch이며 `torch.compile`이나 런타임 CUDA 빌드를 사용하지 않는다.
+
+표준 출력·오류는 `slurm_log/<job-name>-<job-id>.out`과 `.err`에 남는다. 이 폴더 전체는 `.gitignore`로 제외한다. 제출 도우미가 **제출 전에** 로그 폴더를 생성하므로 clone 직후에도 사용할 수 있다. 각 작업은 정상 종료 또는 Python 단계 실패 후 종료된 실행 기록을 `exports/`로 묶으며, 실패 상태는 그대로 유지한다.
+
+```bash
+# 준비 작업만 제출
+bash slurm_script/submit.sh assets
+# 데이터·모델 준비가 이미 성공한 경우 GPU 점검만 제출
+bash slurm_script/submit.sh smoke
+# 경로 등 서버별 설정을 분리할 경우
+bash slurm_script/submit.sh all configs/server.local.json
+```
+
+기존 `bash scripts/prepare_server.sh`도 위 두 작업을 제출하는 도우미로 동작한다. 설정 파일의 상대경로는 항상 `experiment/` 기준이다. 다른 경로에서 제출 도우미를 호출해도 작업 위치와 로그 경로가 고정된다. 같은 복사본에서 준비 작업을 동시에 제출하면 단계별 잠금 때문에 실패할 수 있으므로 중복 제출하지 않는다.
+
+현재는 학습·정확도 평가가 구현되어 있지 않으므로 위 작업으로 얻는 결과는 **서버 준비와 GPU forward 성공 여부**다.
 
 ## 2. 폴더 역할
 
@@ -27,7 +45,9 @@ Python 실행 파일 이름이 다르면 `python3.10` 또는 `python3.12`를 첫
 experiment/
 ├── run.py                   # 어느 현재 디렉토리에서도 실행 가능한 진입점
 ├── cvml/                    # 준비·검증·기록·내보내기 코드
-├── scripts/                 # 설치와 준비 순서 실행
+├── scripts/                 # 환경 확인과 Slurm 제출 도우미
+├── slurm_script/            # sbatch·제출·환경 활성화 스크립트 (Git 추적)
+├── slurm_log/               # Slurm stdout/stderr (Git 제외)
 ├── configs/server.json      # 경로·분할·모델 설정
 ├── requirements/            # 고정 패키지 버전
 ├── tests/                   # 분할·무결성·실패 기록·이동 실행 검증
@@ -44,8 +64,8 @@ experiment/
 │   ├── config.json          # 실행 당시 설정 사본
 │   ├── code/                # 독립적으로 보존한 코드·문서 사본
 │   ├── code_manifest.json   # 위 사본의 SHA256
-│   ├── environment.json     # Python·OS·설치 패키지 버전
-│   ├── console.log          # 출력·오류·하위 프로세스 설치 로그
+│   ├── environment.json     # Python·OS·Conda·Slurm job ID·패키지 버전
+│   ├── console.log          # 출력·오류·하위 프로세스 로그
 │   ├── events.jsonl         # 명령과 단계별 이벤트
 │   ├── artifacts/           # 환경 점검·분할 사본·데이터/모델 출처
 │   └── results/summary.json # 현재 단계의 준비 결과, 정확도 수치 아님
@@ -57,25 +77,27 @@ experiment/
 
 ## 3. 단계별 명령과 성공 기준
 
+다음은 sbatch 내부에서 사용하는 명령이다. 실제 실행은 위 제출 도우미를 사용한다.
+
 ```bash
-.venv/bin/python run.py doctor --require-cuda
-.venv/bin/python run.py prepare-data
-.venv/bin/python run.py prepare-model
-.venv/bin/python run.py smoke-model --device cuda:0
-.venv/bin/python run.py list-runs
+python run.py doctor --require-cuda
+python run.py prepare-data
+python run.py prepare-model
+python run.py smoke-model --device cuda:0
+python run.py list-runs
 ```
 
 | 단계 | 성공 시 남는 근거 | 성공으로 해석할 범위 |
 |---|---|---|
-| setup | pip 로그, `artifacts/pip-freeze.txt` | 패키지 설치·의존성 검사 |
+| setup | Conda·버전 검사, `artifacts/pip-freeze.txt` | 기존 환경의 버전 확인·기록, 설치 없음 |
 | doctor | `artifacts/doctor.json`의 `passed=true`, `cuda_operation_passed=true` | 보이는 첫 GPU에서 실제 행렬 연산 성공 |
 | prepare-data | `artifacts/manifests/`, `dataset_sources.json`, `dataset_locations.json` | 공식 목록 수·분할 중복·파일 해시·전체 이미지/trimap 검사 |
 | prepare-model | `artifacts/model_provenance.json` | 소스 commit·파일 해시·가중치 출처 보존 |
 | smoke-model | `results/summary.json`: `frozen=true`, `eval_mode=true` | FP32 합성 입력의 CLS `[1,384]`, 패치 `[1,256,384]` 확인 |
 
-모든 명령의 `run.json`이 `completed`인지 확인한다. smoke의 시간은 **첫 합성 입력 forward**에 대한 값이며 데이터 처리량·학습 시간·정확도가 아니다. 다른 GPU 번호를 노출하면 doctor의 보이는 첫 GPU와 smoke의 `cuda:0`도 그 GPU를 가리킨다.
+모든 명령의 `run.json`이 `completed`인지 확인한다. smoke의 시간은 **첫 합성 입력 forward**에 대한 값이며 데이터 처리량·학습 시간·정확도가 아니다. GPU는 Slurm이 노출한 한 장을 그대로 사용한다.
 
-환경 버전은 PyTorch **2.7.1 / torchvision 0.22.1 / CUDA 12.8 wheel**, NumPy 2.2.6, Pillow 11.3.0으로 고정했다. 최신 버전으로 자동 변경하지 않는다. [PyTorch 공식 설치 조합](https://pytorch.org/get-started/previous-versions/)과 [Blackwell 지원 안내](https://pytorch.org/blog/pytorch-2-7/)에 근거하며, 이 서버 드라이버에서의 실제 작동 여부는 doctor와 smoke가 검증한다. xFormers는 설치하지 않고 DINO의 기본 PyTorch attention을 사용한다.
+현재 `r-self2`에서 관측한 버전은 PyTorch **2.14.0+cu130 / torchvision 0.29.0+cu130 / CUDA runtime 13.0**, NumPy 2.3.5, Pillow 13.0.0이다. 이 버전을 `configs/server.json`에서 정확히 검사한다. `requirements/base.txt`와 `requirements/torch-cu130.txt`는 해당 버전의 기록이며 setup이 설치에 사용하지 않는다. 실제 B200 드라이버·worker에서의 작동 여부는 doctor와 smoke 성공 기록으로 판단한다. xFormers는 사용하지 않고 DINO의 기본 PyTorch attention을 사용한다.
 
 ## 4. 데이터 분할과 검증
 
@@ -101,7 +123,7 @@ dtd_root/labels/train1.txt   # val1.txt, test1.txt 포함
 ```
 
 ```bash
-.venv/bin/python run.py --config configs/server.json prepare-data --offline
+python run.py --config configs/server.json prepare-data --offline
 ```
 
 `--offline`은 파일 해시·분할·이미지를 검사하지만, 원본 archive의 공식 checksum 검증을 했다고 기록하지 않는다. `image_validation=none`은 파일 디코딩을 생략하는 진단 옵션이며 `data_integrity_passed=false`로 기록한다. 실험용 준비에는 기본 `all`을 사용한다.
@@ -117,20 +139,20 @@ dtd_root/labels/train1.txt   # val1.txt, test1.txt 포함
 서버에서 준비를 완료하면 `exports/preparation_*.tar.gz`와 같은 이름의 `.sha256`이 생긴다. 자동 순서가 실패해도 다음 명령으로 실패 로그를 묶을 수 있다.
 
 ```bash
-.venv/bin/python run.py export --all
+python run.py export --all
 # 특정 실행만 반환할 경우
-.venv/bin/python run.py export --run-id 실제_실행ID
+python run.py export --run-id 실제_실행ID
 ```
 
-**tar.gz와 `.sha256` 두 파일만 이 프로젝트의 `experiment/exports/`로 가져오면 된다.** 데이터 원본·모델 가중치·`.venv`는 묶지 않는다. 묶음 안에는 실행별 코드·설정·환경·로그·분할 사본과 파일별 SHA256이 있다. 이 기록을 보고 서버 준비 결과를 검토한 뒤 파일럿을 구현한다. 아직 정확도 결과는 생성되지 않는다. 설치 자체가 실패해 `.venv`가 없으면 `python3.11 run.py export --all`로도 로그를 묶을 수 있다.
+**tar.gz와 `.sha256` 두 파일만 이 프로젝트의 `experiment/exports/`로 가져오면 된다.** 데이터 원본·모델 가중치·Conda 환경 자체는 묶지 않는다. 묶음 안에는 실행별 코드·설정·환경·로그·분할 사본과 파일별 SHA256이 있다. 이 기록을 보고 서버 준비 결과를 검토한 뒤 파일럿을 구현한다. 아직 정확도 결과는 생성되지 않는다. 내보내기는 활성화한 `r-self2`의 Python으로 실행한다. Slurm 자체의 오류를 분석하려면 `slurm_log/`의 해당 job 로그도 함께 가져온다.
 
 ## 7. 실패와 재실행
 
-- 설치 실패: 해당 `runs/*_setup_*/console.log`를 확인하고 같은 설치 명령을 재실행한다. OS 패키지나 GPU 드라이버를 자동 변경하지 않는다.
+- 환경 확인 실패: 해당 `runs/*_setup_*/console.log`에서 Conda 경로·패키지 버전을 확인한다. 다른 연구에서 쓰는 `r-self2`의 패키지를 자동 변경하지 않는다. 버전을 바꾸기로 했다면 설정·requirements·실행 기록을 함께 갱신한다.
 - 다운로드 중단: 완료되어 checksum 검증을 통과한 파일은 재사용한다. 미완료 `.part` 파일은 다음 실행에서 처음부터 받는다. 전체 archive를 다시 받지 않고 중간 byte부터 이어받는 기능은 없다.
 - 기존 파일 checksum 불일치: 자동 삭제하지 않고 중지한다. 해당 파일을 별도 보관한 후 다시 실행한다.
 - GPU 오류: `doctor.json`, `error.txt`, `console.log`를 반환한다. CPU 실행으로 CUDA 성공을 대신 기록하지 않는다.
 - Ctrl+C는 `interrupted`로 기록한다. 프로세스 강제 종료·서버 재부팅은 `running` 상태를 남길 수 있다. `export --all`은 이 폴더를 제외하고 목록을 출력하므로 필요하면 원본 폴더를 별도로 가져온다. 재실행은 새 ID를 만든다.
 - 같은 복사본에서 준비 명령을 동시에 실행하면 잠금으로 중지한다. 종료된 프로세스의 잠금은 OS가 해제한다.
 
-개발 검증은 `python3 scripts/check_local.py`로 실행한다. 결과와 원본 로그는 `validation/local_checks.json`, `validation/local_tests.log`에 저장된다. 테스트는 임시 디렉토리의 작은 파일·이미지를 사용한다. Pillow가 없는 개발 환경은 이미지 검사 테스트를 생략하며 생략 수를 기록한다. 설치된 서버에서는 이미지 검사도 수행한다. 실제 데이터 다운로드와 GPU 성공 여부는 별도 서버 실행 기록으로 판단한다.
+개발 검증은 활성 `r-self2`에서 `python scripts/check_local.py`로 실행한다. 결과와 원본 로그는 `validation/local_checks.json`, `validation/local_tests.log`에 저장된다. 테스트는 임시 디렉토리의 작은 파일·이미지를 사용한다. Pillow가 없는 개발 환경은 이미지 검사 테스트를 생략하며 생략 수를 기록한다. 설치된 서버에서는 이미지 검사도 수행한다. 실제 데이터 다운로드와 GPU 성공 여부는 별도 서버 실행 기록으로 판단한다. 검증만을 위해 생성한 로그·캐시는 검토가 끝나면 삭제한다.

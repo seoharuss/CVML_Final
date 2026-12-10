@@ -21,20 +21,24 @@ def main():
     target.mkdir(exist_ok=True)
     started = time.perf_counter()
     compiled = compileall.compile_dir(root / "cvml", quiet=1)
-    shell = subprocess.run(["bash", "-n", str(root / "scripts/setup_env.sh"),
-                            str(root / "scripts/prepare_server.sh")], capture_output=True, text=True)
+    shell_files = sorted((root / "scripts").glob("*.sh")) + sorted((root / "slurm_script").glob("*.sh"))
+    shell_files += sorted((root / "slurm_script").glob("*.sbatch"))
+    shell_checks = {str(path.relative_to(root)): subprocess.run(
+        ["bash", "-n", str(path)], capture_output=True, text=True) for path in shell_files}
+    shell_passed = all(check.returncode == 0 for check in shell_checks.values())
     suite = unittest.defaultTestLoader.discover(str(root / "tests"))
     with (target / "local_tests.log").open("w", encoding="utf-8") as log:
         with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
             result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
-    successful = result.wasSuccessful() and compiled and shell.returncode == 0
+    successful = result.wasSuccessful() and compiled and shell_passed
     record = {"schema_version": 1, "checked_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
               "scope": "local fixtures and portability; not real datasets or GPU experiments",
               "python": sys.version, "platform": platform.platform(),
               "unittest": {"run": result.testsRun, "failures": len(result.failures),
                            "errors": len(result.errors), "skipped": len(result.skipped)},
-              "compile_passed": compiled, "bash_syntax_passed": shell.returncode == 0,
-              "bash_error": shell.stderr, "passed": successful,
+              "compile_passed": compiled, "bash_syntax_passed": shell_passed,
+              "bash_error": {name: check.stderr for name, check in shell_checks.items() if check.returncode},
+              "shell_files_checked": list(shell_checks), "passed": successful,
               "elapsed_seconds": round(time.perf_counter() - started, 3),
               "real_data_downloaded": False, "gpu_execution_verified": False,
               "code_sha256": {p.relative_to(root).as_posix(): digest_file(p) for p in code_files()},

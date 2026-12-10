@@ -1,4 +1,4 @@
-import json
+import importlib.metadata
 import os
 import platform
 import shutil
@@ -10,42 +10,35 @@ from pathlib import Path
 from .common import ROOT, write_json
 
 
-def setup_environment(run, python_command):
+def validate_environment(config):
     if platform.system() != "Linux":
-        raise RuntimeError("CUDA 실행 환경 설치는 Linux 서버에서 진행하세요.")
-    executable = shutil.which(python_command)
-    if not executable:
-        raise FileNotFoundError(f"Python 실행 파일 없음: {python_command}. Python 3.11을 권장합니다.")
-    version = json.loads(subprocess.check_output(
-        [executable, "-c", "import sys,json;print(json.dumps(list(sys.version_info[:3])))"], text=True))
-    if tuple(version[:2]) not in {(3, 10), (3, 11), (3, 12)}:
-        raise RuntimeError(f"Python 3.10~3.12가 필요합니다. 선택된 버전: {version}")
-    environment = ROOT / ".venv"
-    interpreter = environment / "bin/python"
-    if environment.exists():
-        if not (environment / "pyvenv.cfg").is_file() or not interpreter.is_file():
-            raise RuntimeError(".venv가 정상적인 가상환경이 아닙니다. 별도 보관 후 다시 실행하세요.")
-        existing = json.loads(subprocess.check_output(
-            [str(interpreter), "-c", "import sys,json;print(json.dumps(list(sys.version_info[:2])))"], text=True))
-        if existing != version[:2]:
-            raise RuntimeError("기존 .venv와 요청한 Python 버전이 다릅니다. 새 폴더에서 준비하세요.")
-    else:
-        run.command([executable, "-m", "venv", str(environment)])
-    run.command([interpreter, "-m", "pip", "--isolated", "--no-cache-dir", "install", "--index-url",
-                 "https://pypi.org/simple", "pip==25.1.1"])
-    run.command([interpreter, "-m", "pip", "--isolated", "--no-cache-dir", "install", "-r",
-                 ROOT / "requirements/torch-cu128.txt"])
-    run.command([interpreter, "-m", "pip", "--isolated", "--no-cache-dir", "install", "--index-url",
-                 "https://pypi.org/simple", "-r", ROOT / "requirements/base.txt"])
-    run.command([interpreter, "-m", "pip", "check"])
-    freeze = subprocess.check_output([str(interpreter), "-m", "pip", "freeze"], text=True)
+        raise RuntimeError("서버 환경 확인은 Linux에서 진행하세요.")
+    if sys.version_info[:2] not in {(3, 10), (3, 11), (3, 12)}:
+        raise RuntimeError("Python 3.10~3.12가 필요합니다.")
+    expected = config["environment"]
+    prefix_value = os.environ.get("CONDA_PREFIX")
+    if (not prefix_value or Path(prefix_value).name != expected["conda_env"]
+            or Path(sys.prefix).resolve() != Path(prefix_value).resolve()):
+        raise RuntimeError(f"conda activate {expected['conda_env']} 후 해당 환경의 python을 사용하세요.")
+    versions = {name: importlib.metadata.version(name) for name in expected["packages"]}
+    mismatches = {name: {"expected": version, "actual": versions[name]}
+                  for name, version in expected["packages"].items() if versions[name] != version}
+    if mismatches:
+        raise RuntimeError(f"설정과 패키지 버전이 다릅니다. 환경을 자동 변경하지 않습니다: {mismatches}")
+    return {"conda_env": expected["conda_env"], "conda_prefix": prefix_value,
+            "selected_python": list(sys.version_info[:3]), "packages": versions,
+            "cuda_runtime_target": expected["cuda_runtime"]}
+
+
+def setup_environment(config, run):
+    report = validate_environment(config)
+    freeze = subprocess.check_output([sys.executable, "-m", "pip", "freeze"], text=True)
     (run.path / "artifacts" / "pip-freeze.txt").write_text(freeze, encoding="utf-8")
-    run.result({"kind": "environment_install", "venv": str(environment),
-                "selected_python": version, "cuda_runtime_target": "12.8",
+    run.result({"kind": "environment_snapshot", **report, "packages_installed": False,
                 "gpu_execution_verified": False, "next_stage": "doctor --require-cuda"})
 
 
-def doctor(run, require_cuda):
+def doctor(config, run, require_cuda):
     report = {"kind": "environment_check", "require_cuda": require_cuda,
               "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
               "cuda_operation_passed": False, "passed": False,
@@ -83,9 +76,9 @@ def doctor(run, require_cuda):
                       numpy=numpy.__version__, pillow=PIL.__version__,
                       torch_cuda_runtime=torch.version.cuda,
                       cuda_available=torch.cuda.is_available())
-        expected = {"torch": "2.7.1", "torchvision": "0.22.1", "numpy": "2.2.6", "pillow": "11.3.0"}
-        if any(str(report[key]).split("+")[0] != value for key, value in expected.items()):
-            raise RuntimeError("패키지 버전이 고정된 requirements와 다릅니다.")
+        report["environment"] = validate_environment(config)
+        if torch.version.cuda != config["environment"]["cuda_runtime"]:
+            raise RuntimeError("PyTorch CUDA runtime이 설정과 다릅니다.")
         if torch.cuda.is_available():
             report["compiled_cuda_architectures"] = torch.cuda.get_arch_list()
             report["devices"] = [{"index": i, "name": torch.cuda.get_device_name(i),
