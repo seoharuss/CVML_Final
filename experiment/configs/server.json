@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "paths": {
+    "data": "data",
+    "cache": "cache",
+    "runs": "runs",
+    "exports": "exports"
+  },
+  "data": {
+    "pet_root": "data/datasets/oxford_iiit_pet",
+    "dtd_root": "data/datasets/dtd",
+    "split_seed": 20261210,
+    "pet_val_fraction": 0.2,
+    "dtd_partition": 1,
+    "image_validation": "all"
+  },
+  "model": {
+    "name": "dinov2_vits14",
+    "repo_commit": "e1277af2ba9496fbadf7aec6eba56e8d882d1e35",
+    "weights_url": "https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth",
+    "expected_weights_sha256": null,
+    "smoke_image_size": 224
+  }
+}

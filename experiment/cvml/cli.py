@@ -1,0 +1,87 @@
+import argparse
+import contextlib
+import fcntl
+import sys
+
+from .common import ROOT, load_config, resolve_path
+from .tracking import Run
+
+
+@contextlib.contextmanager
+def preparation_lock():
+    # Kernel releases flock even on SIGKILL; the file itself is not a stale lock.
+    with (ROOT / ".preparation.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("다른 준비 명령이 실행 중입니다. 해당 실행이 끝난 뒤 다시 시도하세요.") from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def parser():
+    p = argparse.ArgumentParser(description="고정 DINO / Pet / DTD 서버 준비 및 실행 기록")
+    p.add_argument("--config", default="configs/server.json", help="experiment 기준 설정 경로")
+    sub = p.add_subparsers(dest="stage", required=True)
+    setup = sub.add_parser("setup", help="Linux 서버의 프로젝트 전용 .venv 설치")
+    setup.add_argument("--python", default="python3.11", help="Python 3.10~3.12 실행 파일")
+    doctor = sub.add_parser("doctor", help="패키지 및 실제 CUDA 연산 점검")
+    doctor.add_argument("--require-cuda", action="store_true")
+    data = sub.add_parser("prepare-data", help="데이터 다운로드·검증·고정 source 분할")
+    data.add_argument("--offline", action="store_true", help="기존 데이터만 검사; 다운로드하지 않음")
+    model = sub.add_parser("prepare-model", help="고정 commit의 DINO 소스·가중치 준비")
+    model.add_argument("--offline", action="store_true")
+    smoke = sub.add_parser("smoke-model", help="고정 DINO의 합성 입력 1회 forward 확인")
+    smoke.add_argument("--device", default="cuda:0", help="cuda:0 또는 cpu")
+    sub.add_parser("list-runs", help="실행 목록과 runs/index.csv 갱신")
+    export = sub.add_parser("export", help="분석용 실행 기록을 tar.gz로 묶기")
+    choice = export.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--all", action="store_true", help="종료된 모든 실행")
+    choice.add_argument("--run-id", action="append", help="반환할 실행 ID; 여러 번 지정 가능")
+    return p
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        config = load_config(args.config)
+        from .results import export_runs, summarize
+        if args.stage == "list-runs":
+            for record in summarize(config):
+                print(record["run_id"], record["stage"], record["status"], record["elapsed_seconds"])
+            return 0
+        if args.stage == "export":
+            export_runs(config, args.run_id, args.all)
+            return 0
+        with preparation_lock():
+            run = Run(resolve_path(config["paths"]["runs"]), args.stage, config,
+                      [sys.executable, str(ROOT / "run.py"), *(argv if argv is not None else sys.argv[1:])])
+            try:
+                with run.capture():
+                    if args.stage == "setup":
+                        from .environment import setup_environment
+                        setup_environment(run, args.python)
+                    elif args.stage == "doctor":
+                        from .environment import doctor
+                        doctor(run, args.require_cuda)
+                    elif args.stage == "prepare-data":
+                        from .data import prepare_data
+                        prepare_data(config, run, args.offline)
+                    elif args.stage == "prepare-model":
+                        from .model import prepare_model
+                        prepare_model(config, run, args.offline)
+                    elif args.stage == "smoke-model":
+                        from .model import smoke_model
+                        smoke_model(config, run, args.device)
+            finally:
+                summarize(config)
+        print(f"완료: {run.id}")
+        return 0
+    except KeyboardInterrupt:
+        print("사용자가 중단했습니다. 현재 실행 로그를 보존했습니다.", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"실패: {exc}", file=sys.stderr)
+        return 1
