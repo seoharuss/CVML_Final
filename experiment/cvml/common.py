@@ -26,6 +26,20 @@ def write_json(path, value):
     os.replace(temporary, path)
 
 
+def hash_json(value):
+    return hashlib.sha256(json_bytes(value)).hexdigest()
+
+
+def write_npz(path, **arrays):
+    import numpy as np
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("wb") as stream:
+        np.savez_compressed(stream, **arrays)
+    os.replace(temporary, path)
+
+
 def resolve_path(value):
     path = Path(value).expanduser()
     return (ROOT / path).resolve() if not path.is_absolute() else path.resolve()

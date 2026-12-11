@@ -1,21 +1,18 @@
-# CVML 실험 — B200 1장 서버 준비
+# CVML 실험 — B200 1장
 
-**`experiment/`만 서버로 복사하면 사용할 수 있는 독립 실행 폴더다.** 현재는 기존 Conda 환경 확인, 데이터 검증·분할, DINOv2 준비, GPU forward 점검과 실행 기록 반환을 제공한다. 학습·특징 추출·정확도 평가는 아직 구현하지 않았다. 연구 조건은 [PROTOCOL.md](PROTOCOL.md)에 보존했다.
+**`experiment/`만 서버로 복사하면 실행할 수 있다.** Oxford-IIIT Pet의 정답 trimap과 DTD 배경을 사용해 고정 DINOv2 특징 분류기의 배경 민감도를 비교한다. 데이터·모델 준비, 배경 합성, 특징 추출, 6개 비교 방법의 학습·검증·테스트 평가와 분석용 내보내기를 구현했다. 연구 조건은 [PROTOCOL.md](PROTOCOL.md)에 정리했다.
 
-## 1. 현재 서버에서 실행
-
-기존 Conda **`r-self2`** 환경을 사용한다. 새로운 `.venv`를 만들거나 패키지를 자동 설치·다운그레이드하지 않는다. Python 3.10~3.12가 필요하며 현재 환경은 Python 3.12다. 데이터·모델·결과는 NAS의 이 폴더에 저장한다. 여유 디스크는 20GB 이상을 권장하며 실제 용량은 doctor 기록에서 확인한다.
+## 서버에서 제출
 
 ```bash
-conda activate r-self2
 cd /home/nas_main/youngwoo/home/inki/cvml/CVML_Final/experiment
 mkdir -p slurm_log
 sbatch slurm_script/submit.sh
 ```
 
-`slurm_script/submit.sh`는 **`#SBATCH` 헤더가 있는 단일 작업스크립트**다. 상단에서 GPU·CPU·메모리·시간·작업 위치·로그 경로를 수정한다. 본문 상단에는 프로젝트 경로와 Conda 경로·환경 이름이 있다. 다른 서버나 위치로 복사했다면 이 경로들을 함께 수정한다.
+[slurm_script/submit.sh](slurm_script/submit.sh)는 `#SBATCH` 헤더가 있는 단일 작업스크립트다. **현재 기본값 `EXPERIMENT_MODE="full"`은 본 실험을 실행한다.** 작업 안에서 Conda **`r-self2`**를 자동 활성화한다. 패키지는 자동 설치·변경하지 않는다.
 
-| 상단 설정 | 초기값 |
+| 스크립트 상단 설정 | 값 |
 |---|---|
 | GPU | `--gres=gpu:1` |
 | CPU | `--cpus-per-gpu=8` |
@@ -23,139 +20,112 @@ sbatch slurm_script/submit.sh
 | 시간 상한 | `--time=04:00:00` |
 | QoS | `--qos=own` |
 
-이 한 작업에서 **환경 확인 → CUDA 연산 검사 → 데이터 준비 → 모델 준비 → 합성 입력 forward → 결과 내보내기**를 순서대로 실행한다. 중간 단계가 실패하면 이후 준비·점검 단계는 실행하지 않고 종료된 실행 기록을 내보낸다. GPU 한 장은 준비 작업 전체 시간 동안 할당된다. 시간·메모리는 초기 준비용 상한이며 첫 실행에서 실제 소요량을 확인한 뒤 조정한다.
+다른 경로로 옮겼다면 헤더의 작업·로그 경로와 본문의 `EXPERIMENT_DIR`, `CONDA_BASE`도 수정한다. Slurm은 스크립트 시작 전에 로그 파일을 열기 때문에 첫 제출 전에 `slurm_log/`가 있어야 한다. `bash slurm_script/submit.sh`로 로그인 노드에서 직접 실행하면 중단한다. `--export=NONE`을 사용하며 `CUDA_VISIBLE_DEVICES`를 변경하지 않는다.
 
-작업 안에서 `r-self2`를 자동 활성화하므로 제출 셸에서 다른 환경이 사용되더라도 worker의 Python은 `r-self2`다. `--export=NONE`을 명시하고 Slurm이 노출한 GPU를 `cuda:0`으로 사용한다. `CUDA_VISIBLE_DEVICES`는 변경하지 않는다. 현재 코드는 eager PyTorch이며 `torch.compile`이나 런타임 CUDA 빌드를 사용하지 않는다.
+실행 순서는 **환경 검사 → CUDA 연산 검사 → 준비된 데이터·모델의 오프라인 무결성 검사 → train/val 특징 추출·분류기 선택 → 모든 seed의 선택 확정 → 최종 test 평가 → 내보내기**다. 실패한 경우에도 종료된 실행 기록을 내보낸다. **본 실험의 B200 실행 시간·최대 메모리는 아직 측정하지 않았으므로 4시간·16G 내 완료를 보장하지 않는다.** 기존 준비 작업에서는 B200의 CUDA 연산과 DINO 합성 입력 forward가 통과했다.
 
-표준 출력·오류는 `slurm_log/<job-name>-<job-id>.out`과 `.err`에 남는다. 로그 파일은 스크립트 시작 전에 Slurm이 열기 때문에 **첫 제출 전에 `slurm_log/`를 만들어야 한다.** 서버의 `slurm_log/`, `runs/`, `data/`, `cache/`, `tokens/`는 Git에서 제외한다. 로컬 전달용 `exports/`의 압축 파일과 SHA256 파일은 Git에 포함한다.
+본문 상단의 `EXPERIMENT_MODE`로 세 가지 실행을 선택한다.
+
+| 모드 | 작업 |
+|---|---|
+| `full` | 전체 train/val/test, 3개 seed, 6개 방법의 본 실험 |
+| `pilot` | 품종별 train 최대 2장·val 최대 1장, 첫 seed, 배경 쌍 1개, 작은 탐색 범위; test 특징 추출·평가 없음 |
+| `prepare` | 최초 데이터·모델 다운로드와 검증, 합성 입력 GPU smoke |
+
+이미 준비된 현재 서버에서는 `full`이 데이터·가중치를 재사용한다. 새로운 서버에서 캐시가 없다면 먼저 `prepare`로 실행한다. 첫 실제 worker 점검을 작게 하려면 `pilot`으로 변경한다. pilot은 source ID 순으로 부분집합을 고르며, 어떤 품종의 유효 전경 source가 하나도 없으면 중단한다.
 
 ```bash
-# 서버별 설정 파일로 직접 제출
+# 별도 설정으로 제출: 상대경로는 항상 experiment/ 기준
 sbatch slurm_script/submit.sh configs/server.local.json
-# 로그 폴더 생성까지 포함하는 기존 도우미
+# 로그 폴더를 만들고 같은 스크립트를 제출하는 도우미
 bash scripts/prepare_server.sh
 ```
 
-`bash scripts/setup_env.sh`는 활성 `r-self2` 환경의 패키지 버전을 검사하고 `pip freeze`를 기록하는 선택적 사전 점검이다. 같은 점검이 배치 작업의 첫 단계에도 포함되며 설치 명령은 실행하지 않는다. 현재 환경과 `configs/server.json`의 `environment`가 다르면 중지한다.
+## 본 실험 설정과 비교 방법
 
-설정 파일의 상대경로는 항상 `experiment/` 기준이다. 로그인 노드에서 배치 스크립트를 `bash`로 직접 실행하면 중단하도록 했다. 같은 복사본에서 준비 작업을 동시에 제출하면 단계별 잠금 때문에 실패할 수 있으므로 중복 제출하지 않는다.
+[configs/server.json](configs/server.json)의 `experiment`가 실행 조건을 결정한다.
 
-현재는 학습·정확도 평가가 구현되어 있지 않으므로 위 작업으로 얻는 결과는 **서버 준비와 GPU forward 성공 여부**다.
+| 설정 | 기본값 |
+|---|---|
+| 해상도 | 224×224, RGB bicubic·원시 trimap nearest, 정사각형 직접 resize |
+| 배경 | source당 독립 쌍 `R=4`, 원본 1개 + 합성 occurrence 8개 |
+| seed | 20261211, 20261212, 20261213 |
+| 특징 추출 | FP32, batch 128, DataLoader worker 4, 연산 thread 2 |
+| head 노름 후보 | 1, 2, 4, 8, 16 |
+| 규제 계수 후보 | 0, 0.1, 1, 10, 100 |
+| head 최적화 | FP64 L-BFGS, 최대 250 iteration, history 20 |
+| 신뢰구간 | 품종별 source bootstrap 1,000회, 95% |
 
-## 2. 폴더 역할
+Backbone은 registers 없는 공식 `dinov2_vits14`이며 항상 frozen/eval이다. 마지막 정규화 패치 토큰에서 전경 특징을 집계한다. 원본과 합성 이미지에서 전경·불확실 경계를 보존하고 확실한 배경(label 2)만 교체한다. 14×14 전체에 배경 픽셀이 없는 패치 중 확실한 전경(label 1)이 있는 패치만 면적으로 가중한다. 한 source의 모든 view는 같은 가중치를 쓴다.
+
+| 방법 | 특징과 학습 view | 보고 모집단 |
+|---|---|---|
+| `cls_original` | CLS, 원본만 학습 | 전체 source |
+| `global_original` | 전체 패치 평균, 원본만 학습 | 전체 source |
+| `fg_original` | 전경 집계, 원본만 학습 | 공통 유효 전경 source |
+| `fg_augmentation` | 전경 집계, 원본+동일한 2R 합성 occurrence | 공통 유효 전경 source |
+| `fg_covariance` | 같은 증강 손실 + 학습 배경 쌍 공분산 규제 | 공통 유효 전경 source |
+| `fg_rotated` | 같은 증강 손실 + 스펙트럼 보존 회전 공분산 규제 | 공통 유효 전경 source |
+
+모든 head는 클래스 중심화하고 가중치 Frobenius 노름을 고정한다. 검증 점수는 **원본·배경 교체의 품종 평균 정확도 평균**이다. CLS/전역/전경 원본과 증강 기준선은 각각 노름을 고른다. 제안·회전 대조군은 증강 기준선의 노름을 공유하고 같은 검증 grid에서 각자 규제 계수를 고른다. 모든 후보는 같은 seed 초기값에서 새로 최적화한다. 동점은 작은 노름·작은 규제 계수를 우선한다.
+
+선택한 모든 seed의 head 경로·해시를 `artifacts/selection_lock.json`에 저장한 뒤 test 특징을 처음 추출한다. 최적화 목적값·gradient·iteration·상한 도달 여부도 보존한다. iteration 상한 도달은 수렴 성공을 뜻하지 않는다.
+
+정확도·품종 평균 정확도·원본 대비 하락폭·예측 flip을 원본/배경 교체별로 보고한다. 동일 source의 모든 view를 함께 bootstrap하며, seed 통합 시 source별 점수를 먼저 평균한다. 신뢰구간은 선택된 학습 seed를 조건으로 한 source 불확실성이며 seed 간 표준편차는 별도로 남긴다. 전경 방법 간 차이는 같은 source·seed를 짝지어 계산한다. 검증 수치는 설정 선택에 쓰였으므로 최종 성능 판단에는 test를 사용한다.
+
+## 폴더와 분석 결과
 
 ```text
 experiment/
-├── run.py                   # 어느 현재 디렉토리에서도 실행 가능한 진입점
-├── cvml/                    # 준비·검증·기록·내보내기 코드
-├── scripts/                 # 환경 확인과 Slurm 제출 도우미
-├── slurm_script/submit.sh    # 상단 #SBATCH 설정으로 직접 제출하는 단일 작업스크립트
-├── slurm_log/               # Slurm stdout/stderr (Git 제외)
-├── configs/server.json      # 경로·분할·모델 설정
-├── requirements/            # 고정 패키지 버전
-├── tests/                   # 분할·무결성·실패 기록·이동 실행 검증
-├── data/                    # 서버에만 보존 (Git 제외)
-│   ├── archives/            # 공식 checksum을 검사한 원본 archive
-│   ├── datasets/            # Pet, DTD의 실제 파일
-│   └── manifests/<해시>/    # 고정 분할 목록·파일 해시·품종별 수
-├── cache/                   # 서버에만 보존 (Git 제외)
-│   ├── archives/            # commit을 고정한 DINO 소스 archive
-│   ├── repositories/        # 해당 commit의 코드
-│   └── weights/             # 사전학습 가중치
-├── runs/<실행ID>/           # 단계별 설정·코드·환경·로그·결과 (Git 제외)
-│   ├── run.json             # 명령·상태·시작/종료 UTC·실제 경과 시간
-│   ├── config.json          # 실행 당시 설정 사본
-│   ├── code/                # 독립적으로 보존한 코드·문서 사본
-│   ├── code_manifest.json   # 위 사본의 SHA256
-│   ├── environment.json     # Python·OS·Conda·Slurm job ID·패키지 버전
-│   ├── console.log          # 출력·오류·하위 프로세스 로그
-│   ├── events.jsonl         # 명령과 단계별 이벤트
-│   ├── artifacts/           # 환경 점검·분할 사본·데이터/모델 출처
-│   └── results/summary.json # 현재 단계의 준비 결과, 정확도 수치 아님
-├── runs/index.csv           # 어느 실행이 무엇을 했는지 한눈에 확인
-└── exports/                 # Git 추적: 로컬로 전달할 tar.gz와 SHA256
+├── run.py                         # CLI 진입점
+├── cvml/                          # 준비·실험·통계·기록·내보내기
+├── configs/server.json            # 환경·분할·모델·실험 설정
+├── slurm_script/submit.sh         # 상단 자원 설정과 실행 모드
+├── slurm_log/                     # Slurm stdout/stderr, Git 제외
+├── data/                          # 원본 데이터·분할 manifest, Git 제외
+├── cache/                         # Git 제외
+│   ├── repositories/, weights/    # 고정 DINO 코드·사전학습 가중치
+│   ├── features/<해시>/           # 재개 가능한 특징 배열·진행 상태·checksum
+│   └── classifiers/<해시>/        # 완료된 분류기 후보와 최적화 기록
+├── runs/<실행ID>/                 # Git 제외
+│   ├── run.json, config.json      # 상태·시간·설정
+│   ├── code/, code_manifest.json  # 실행 당시 코드 사본·파일 해시
+│   ├── environment.json           # Python·패키지·Conda·Slurm 기록
+│   ├── console.log, events.jsonl  # 단계·진행 로그
+│   ├── artifacts/                 # 분할·출처·유효 전경·donor 계획·공분산·선택 lock
+│   └── results/
+│       ├── summary.json           # 완료 여부·통합 성능·실험 제한
+│       ├── validation_grid.csv    # 후보별 검증 성능·최적화 기록
+│       ├── metrics.csv            # seed/방법/분할별 지표와 신뢰구간
+│       ├── per_class.csv          # 품종별 성능
+│       ├── aggregate_metrics.json # seed 평균·source CI·seed 표준편차
+│       ├── paired_comparisons.json
+│       └── seed_<seed>/
+│           ├── heads/*.npz        # 선택한 weight·bias
+│           └── val/, test/        # predictions.csv·per_source.csv
+├── tests/                         # 작은 CPU fixture의 회귀 검증
+└── exports/                       # Git 추적: 로컬 전달용 tar.gz·SHA256
 ```
 
-실행 ID는 `UTC시각_명령_무작위ID`다. 재실행은 새 폴더를 생성하므로 이전 성공·실패 로그를 덮어쓰지 않는다. 공유 데이터·모델은 재사용하고, 각 실행은 설정과 사용한 파일의 해시를 보존한다. 분할 manifest는 경로가 상대경로이므로 서버 위치가 바뀌어도 source를 추적할 수 있다.
+유효 전경 표에는 품종·source별 유효 여부, 사용 패치 수와 전경 면적이 있다. donor 계획은 복원추출 중복을 포함해 각 occurrence를 보존한다. 공분산 파일에는 `C_bg`, `Q`, `Q C_bg Q^T`와 고유값이 있다. 예측 CSV는 원본/source/donor/seed/방법별 예측과 정답 확률·신뢰도·NLL을 포함한다. 모든 정확도 단위는 0~1이다.
 
-## 3. 단계별 명령과 성공 기준
-
-다음은 sbatch 내부에서 사용하는 명령이다. 실제 실행은 위 작업스크립트를 sbatch로 제출한다.
+**서버 생성물 중 `exports/`만 Git에 포함한다.** 소스·설정·문서는 계속 추적하고 `slurm_log/`, `runs/`, `data/`, `cache/`, `tokens/`는 제외한다. 내보낸 `experiment_*.tar.gz`와 `.sha256`을 커밋·푸시하면 로컬 `git pull --ff-only`로 받을 수 있다. 압축에는 실행별 코드·설정·환경·로그·manifest·지표·예측·선택된 작은 head가 들어간다. 원본 데이터, backbone 가중치, 전체 특징 캐시, Conda 환경은 들어가지 않는다. Slurm 로그는 별도로 가져온다. 준비 작업만 있으면 기존 `preparation_*.tar.gz` 이름을 쓴다.
 
 ```bash
-python run.py doctor --require-cuda
-python run.py prepare-data
-python run.py prepare-model
-python run.py smoke-model --device cuda:0
+# r-self2 활성화 후, 종료된 실행을 수동으로 묶기
+python run.py export --all
+python run.py export --run-id 실제_실행ID
 python run.py list-runs
 ```
 
-| 단계 | 성공 시 남는 근거 | 성공으로 해석할 범위 |
-|---|---|---|
-| setup | Conda·버전 검사, `artifacts/pip-freeze.txt` | 기존 환경의 버전 확인·기록, 설치 없음 |
-| doctor | `artifacts/doctor.json`의 `passed=true`, `cuda_operation_passed=true` | 보이는 첫 GPU에서 실제 행렬 연산 성공 |
-| prepare-data | `artifacts/manifests/`, `dataset_sources.json`, `dataset_locations.json` | 공식 목록 수·분할 중복·파일 해시·전체 이미지/trimap 검사 |
-| prepare-model | `artifacts/model_provenance.json` | 소스 commit·파일 해시·가중치 출처 보존 |
-| smoke-model | `results/summary.json`: `frozen=true`, `eval_mode=true` | FP32 합성 입력의 CLS `[1,384]`, 패치 `[1,256,384]` 확인 |
+## 데이터·모델 고정과 재실행
 
-모든 명령의 `run.json`이 `completed`인지 확인한다. smoke의 시간은 **첫 합성 입력 forward**에 대한 값이며 데이터 처리량·학습 시간·정확도가 아니다. GPU는 Slurm이 노출한 한 장을 그대로 사용한다.
+Pet 공식 trainval 3,680개를 품종별 약 20% 검증 분할(seed 20261210)로 나눈다. 현재 manifest는 **train 2,944 / val 736 / test 3,669**다. DTD partition 1의 train/val/test는 각각 1,880개이며 donor는 source와 같은 split에서만 뽑는다. donor 종류 라벨은 모델 입력에 넣지 않는다. 모든 이미지 디코딩·RGB/trimap 크기·원시 label 1/2/3·분할 중복과 파일 해시를 확인한다. test 파일의 사전 접근은 무결성 검사에 한정하며 모델 선택에 사용하지 않는다.
 
-현재 `r-self2`에서 관측한 버전은 PyTorch **2.14.0+cu130 / torchvision 0.29.0+cu130 / CUDA runtime 13.0**, NumPy 2.3.5, Pillow 13.0.0이다. 이 버전을 `configs/server.json`에서 정확히 검사한다. `requirements/base.txt`와 `requirements/torch-cu130.txt`는 해당 버전의 기록이며 setup이 설치에 사용하지 않는다. 실제 B200 드라이버·worker에서의 작동 여부는 doctor와 smoke 성공 기록으로 판단한다. xFormers는 사용하지 않고 DINO의 기본 PyTorch attention을 사용한다.
+DINO 소스 commit은 `e1277af2ba9496fbadf7aec6eba56e8d882d1e35`다. source와 가중치 파일 해시를 재검사한다. 가중치의 최초 관측 SHA256을 보존하며, 별도로 검증한 값은 `expected_weights_sha256`으로 강제할 수 있다. 현재 환경은 Python 3.12, torch 2.14.0+cu130, torchvision 0.29.0+cu130, NumPy 2.3.5, Pillow 13.0.0이다. 설정의 버전과 다르면 중단한다. xFormers·`torch.compile`·런타임 CUDA 빌드는 사용하지 않는다.
 
-## 4. 데이터 분할과 검증
+특징은 기본 8 batch마다 flush하고 SHA256과 완료 위치를 원자적으로 기록한다. 재제출하면 새 `runs/`를 만들고 동일 코드·입력·설정의 완료 구간과 완료된 head 후보를 재사용한다. 중단된 head 하나는 처음부터 다시 학습한다. checksum 불일치는 자동 삭제하지 않고 오류로 처리한다. 재개는 동일 설정의 수치 기록을 위한 기능이며 test 결과를 본 뒤 설정을 바꾸는 근거가 되지 않는다.
 
-[configs/server.json](configs/server.json)에서 기본 분할을 선언한다.
+같은 복사본의 동시 실행은 잠금으로 막는다. 실행 중 같은 checkout의 실험 코드를 수정하면 중단하도록 했다. 수정 작업은 별도 checkout에서 한다. SIGTERM/Ctrl+C는 중단 상태를 기록하고 가능한 마지막 특징 batch를 보존한다. SIGKILL·시간 제한은 `running` 기록을 남길 수 있으며 자동 재제출은 하지 않는다. `export --all`은 `running` 기록을 제외한다.
 
-- Pet 공식 `trainval.txt` 3,680개에서 **품종별 약 20%를 검증용**으로 분리한다. seed는 20261210이며 품종마다 반올림한다. 공식 test 3,669개는 유지한다. 클래스 ID는 0~36으로 저장한다.
-- DTD 공개 **partition 1**의 train/val/test 목록을 그대로 쓰며 각각 1,880개다. donor 파일명은 저장하지만 종류 라벨을 모델 입력 필드로 넣지 않는다.
-- 모든 파일의 SHA256을 보존하고, 기본 `image_validation=all`에서 전체 이미지 디코딩, Pet 이미지/trimap 크기 일치, 원시 mask 값 1/2/3을 검사한다. palette mask를 회색조로 바꿔 label을 손상시키지 않는다.
-- manifest는 `pet_train.csv`, `pet_val.csv`, `pet_test.csv`, `dtd_train.csv`, `dtd_val.csv`, `dtd_test.csv`, `classes.json`, `split_spec.json`으로 구성한다. 학습 source와 모든 합성 view는 다음 단계에서도 같은 split을 사용해야 한다.
-- 준비 과정에서 test 파일에 접근하는 목적은 무결성·분할 확인이다. 모델 추론·튜닝·정확도 계산은 하지 않는다. 전경 유효 패치와 품종별 제외 수는 다음 파일럿에서 확인한다.
-
-Pet 두 archive와 DTD archive의 MD5는 [torchvision Pet 메타데이터](https://github.com/pytorch/vision/blob/main/torchvision/datasets/oxford_iiit_pet.py), [DTD 메타데이터](https://github.com/pytorch/vision/blob/main/torchvision/datasets/dtd.py)에 공개된 값과 대조한다. 추가로 로컬 SHA256을 기록한다. 경로를 벗어나는 tar 항목·링크·특수 파일은 추출하지 않는다.
-
-이미 서버에 데이터가 있으면 `pet_root`, `dtd_root`를 다음 구조의 경로로 바꾸고 오프라인 명령을 실행할 수 있다. 모든 설정의 상대경로는 **config 파일 위치나 현재 디렉토리가 아닌 `experiment/` 기준**이다. 절대경로도 허용한다.
-
-```text
-pet_root/images/*.jpg
-pet_root/annotations/trainval.txt
-pet_root/annotations/test.txt
-pet_root/annotations/trimaps/*.png
-dtd_root/images/<texture>/*.jpg
-dtd_root/labels/train1.txt   # val1.txt, test1.txt 포함
-```
-
-```bash
-python run.py --config configs/server.json prepare-data --offline
-```
-
-`--offline`은 파일 해시·분할·이미지를 검사하지만, 원본 archive의 공식 checksum 검증을 했다고 기록하지 않는다. `image_validation=none`은 파일 디코딩을 생략하는 진단 옵션이며 `data_integrity_passed=false`로 기록한다. 실험용 준비에는 기본 `all`을 사용한다.
-
-## 5. 모델 출처
-
-공식 [DINOv2 commit e1277af2ba9496fbadf7aec6eba56e8d882d1e35](https://github.com/facebookresearch/dinov2/commit/e1277af2ba9496fbadf7aec6eba56e8d882d1e35)의 `dinov2_vits14`를 사용한다. 모델 크기를 결정하는 소스와 가중치를 모두 고정하며 registers는 없다. 소스 전체의 파일 해시도 비교하므로 캐시 코드가 변경되면 중지한다.
-
-가중치 URL은 공식 공개 서버다. 기본 설정의 가중치 SHA256은 **처음 받은 파일에서 관측한 값**이며 공개된 정답 SHA256과 대조했다는 뜻이 아니다. 다음 실행부터 receipt와 비교하고, 별도로 검증한 값이 있으면 `expected_weights_sha256`에 넣어 강제 대조할 수 있다. 다운로드만 성공한 상태와 실제 forward 성공은 별도로 기록한다.
-
-## 6. 결과를 이 컴퓨터로 가져오기
-
-서버에서 준비를 완료하면 `exports/preparation_*.tar.gz`와 같은 이름의 `.sha256`이 생긴다. 자동 순서가 실패해도 다음 명령으로 실패 로그를 묶을 수 있다.
-
-```bash
-python run.py export --all
-# 특정 실행만 반환할 경우
-python run.py export --run-id 실제_실행ID
-```
-
-**`exports/`의 tar.gz와 `.sha256` 두 파일을 Git에 커밋·푸시해 전달한다.** 로컬에서 `git pull --ff-only`하면 이 프로젝트의 `experiment/exports/`로 함께 내려받는다. 원본 `slurm_log/`, `runs/`, `data/`, `cache/`는 서버에 보존하고 Git에 올리지 않는다. 압축 묶음에는 실행별 코드·설정·환경·로그·분할의 사본과 파일별 SHA256이 있으며, 데이터 원본·모델 가중치·Conda 환경 자체는 묶지 않는다. 이 기록을 보고 서버 준비 결과를 검토한 뒤 파일럿을 구현한다. 아직 정확도 결과는 생성되지 않는다. 내보내기는 활성화한 `r-self2`의 Python으로 실행한다. Slurm 자체의 오류를 분석하려면 `slurm_log/`의 해당 job 로그를 별도로 가져온다.
-
-## 7. 실패와 재실행
-
-- 환경 확인 실패: 해당 `runs/*_setup_*/console.log`에서 Conda 경로·패키지 버전을 확인한다. 다른 연구에서 쓰는 `r-self2`의 패키지를 자동 변경하지 않는다. 버전을 바꾸기로 했다면 설정·requirements·실행 기록을 함께 갱신한다.
-- 다운로드 중단: 완료되어 checksum 검증을 통과한 파일은 재사용한다. 미완료 `.part` 파일은 다음 실행에서 처음부터 받는다. 전체 archive를 다시 받지 않고 중간 byte부터 이어받는 기능은 없다.
-- 기존 파일 checksum 불일치: 자동 삭제하지 않고 중지한다. 해당 파일을 별도 보관한 후 다시 실행한다.
-- GPU 오류: `doctor.json`, `error.txt`, `console.log`를 반환한다. CPU 실행으로 CUDA 성공을 대신 기록하지 않는다.
-- Ctrl+C는 `interrupted`로 기록한다. 프로세스 강제 종료·서버 재부팅은 `running` 상태를 남길 수 있다. `export --all`은 이 폴더를 제외하고 목록을 출력하므로 필요하면 원본 폴더를 별도로 가져온다. 재실행은 새 ID를 만든다.
-- 같은 복사본에서 준비 명령을 동시에 실행하면 잠금으로 중지한다. 종료된 프로세스의 잠금은 OS가 해제한다.
-
-개발 검증은 활성 `r-self2`에서 `python scripts/check_local.py`로 실행한다. 결과와 원본 로그는 `validation/local_checks.json`, `validation/local_tests.log`에 저장된다. 테스트는 임시 디렉토리의 작은 파일·이미지를 사용한다. Pillow가 없는 개발 환경은 이미지 검사 테스트를 생략하며 생략 수를 기록한다. 설치된 서버에서는 이미지 검사도 수행한다. 실제 데이터 다운로드와 GPU 성공 여부는 별도 서버 실행 기록으로 판단한다. 검증만을 위해 생성한 로그·캐시는 검토가 끝나면 삭제한다.
+개발 검증은 `r-self2`에서 작은 임시 입력으로 수행한다. `PYTHONDONTWRITEBYTECODE=1 python -B -m unittest discover -s tests`는 결과를 터미널에 출력한다. `scripts/check_local.py`는 별도 기록이 필요할 때 사용하는 도구로 `validation/`에 로그를 남긴다. 검토용 임시 로그·파일·캐시는 검토가 끝나면 삭제한다. CPU fixture 통과는 실제 B200 본 실험의 완료·성능을 뜻하지 않는다.

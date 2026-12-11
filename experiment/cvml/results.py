@@ -72,11 +72,12 @@ def export_runs(config, run_ids=None, export_all=False):
                 "skipped_running_run_ids": skipped,
                 "files": {**{name: digest_file(path) for name, path in files.items()},
                           **{name: hashlib.sha256(payload).hexdigest() for name, payload in generated.items()}},
-                "excludes": ["raw datasets", "model weights", "venv", "shared feature caches"]}
+                "excludes": ["raw datasets", "backbone weights", "venv", "shared feature caches"]}
     exports = resolve_path(config["paths"]["exports"])
     exports.mkdir(parents=True, exist_ok=True)
     tag = utc_now().replace(":", "").replace("-", "").replace("+", "_")
-    destination = exports / f"preparation_{tag}_{uuid.uuid4().hex[:6]}.tar.gz"
+    prefix = "experiment" if any(r["stage"] == "run-experiment" and r["run_id"] in selected for r in records) else "preparation"
+    destination = exports / f"{prefix}_{tag}_{uuid.uuid4().hex[:6]}.tar.gz"
     partial = destination.with_name(destination.name + ".part")
     with tarfile.open(partial, "w:gz") as archive:
         for name, path in files.items():

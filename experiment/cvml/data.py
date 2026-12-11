@@ -242,6 +242,6 @@ def build_manifests(config, run, *, expected_pet=(3680, 3669, 37), expected_dtd=
                "manifest_directory": str(target), "counts": counts,
                "image_validation": cfg["image_validation"],
                "data_integrity_passed": validate_images,
-               "eligibility_and_foreground_pooling": "not_implemented_yet"}
+               "eligibility_and_foreground_pooling": "computed_by_run-experiment"}
     run.result(summary)
     return summary

@@ -1,10 +1,22 @@
 import argparse
 import contextlib
 import fcntl
+import signal
 import sys
 
 from .common import ROOT, load_config, resolve_path
 from .tracking import Run
+
+
+@contextlib.contextmanager
+def termination_handler():
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt("SIGTERM")
+    previous = signal.signal(signal.SIGTERM, interrupted)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 @contextlib.contextmanager
@@ -22,7 +34,7 @@ def preparation_lock():
 
 
 def parser():
-    p = argparse.ArgumentParser(description="고정 DINO / Pet / DTD 서버 준비 및 실행 기록")
+    p = argparse.ArgumentParser(description="고정 DINO / Pet / DTD 준비·배경 강건성 실험")
     p.add_argument("--config", default="configs/server.json", help="experiment 기준 설정 경로")
     sub = p.add_subparsers(dest="stage", required=True)
     sub.add_parser("setup", help="기존 Conda 환경 버전 확인·기록 (패키지 설치 없음)")
@@ -34,6 +46,9 @@ def parser():
     model.add_argument("--offline", action="store_true")
     smoke = sub.add_parser("smoke-model", help="고정 DINO의 합성 입력 1회 forward 확인")
     smoke.add_argument("--device", default="cuda:0", help="cuda:0 또는 cpu")
+    experiment = sub.add_parser("run-experiment", help="고정 특징 분류기 학습·배경 교체 평가")
+    experiment.add_argument("--device", default="cuda:0", choices=("cuda:0", "cpu"))
+    experiment.add_argument("--pilot", action="store_true", help="작은 train/val 부분집합만 검사; test 미평가")
     sub.add_parser("list-runs", help="실행 목록과 runs/index.csv 갱신")
     export = sub.add_parser("export", help="분석용 실행 기록을 tar.gz로 묶기")
     choice = export.add_mutually_exclusive_group(required=True)
@@ -58,7 +73,7 @@ def main(argv=None):
             run = Run(resolve_path(config["paths"]["runs"]), args.stage, config,
                       [sys.executable, str(ROOT / "run.py"), *(argv if argv is not None else sys.argv[1:])])
             try:
-                with run.capture():
+                with run.capture(), termination_handler():
                     if args.stage == "setup":
                         from .environment import setup_environment
                         setup_environment(config, run)
@@ -74,12 +89,15 @@ def main(argv=None):
                     elif args.stage == "smoke-model":
                         from .model import smoke_model
                         smoke_model(config, run, args.device)
+                    elif args.stage == "run-experiment":
+                        from .experiment import run_experiment
+                        run_experiment(config, run, args.device, args.pilot)
             finally:
                 summarize(config)
         print(f"완료: {run.id}")
         return 0
     except KeyboardInterrupt:
-        print("사용자가 중단했습니다. 현재 실행 로그를 보존했습니다.", file=sys.stderr)
+        print("실행이 중단되었습니다. 로그와 완료된 캐시를 보존했습니다.", file=sys.stderr)
         return 130
     except Exception as exc:
         print(f"실패: {exc}", file=sys.stderr)

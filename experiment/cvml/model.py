@@ -49,23 +49,29 @@ def prepare_model(config, run, offline=False, record_result=True):
     return provenance
 
 
-def smoke_model(config, run, device):
-    # The optional compiled xFormers dependency is intentionally excluded.
+def load_frozen_model(config, device):
+    """Load only the prepared local source/weights; never train the backbone."""
     os.environ["XFORMERS_DISABLED"] = "1"
-    provenance = prepare_model(config, run, offline=True, record_result=False)
     import torch
     source, weights = model_paths(config)
     if not (device == "cpu" or device.startswith("cuda:")):
         raise ValueError("device는 cpu 또는 cuda:번호 형식이어야 합니다.")
     if device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA를 사용할 수 없습니다. doctor --require-cuda부터 확인하세요.")
-    torch.manual_seed(0)
-    started = time.perf_counter()
     model = torch.hub.load(str(source), config["model"]["name"], source="local", pretrained=False)
     state = torch.load(weights, map_location="cpu", weights_only=True)
     model.load_state_dict(state, strict=True)
     model.requires_grad_(False)
     model.eval().to(device)
+    return model
+
+
+def smoke_model(config, run, device):
+    provenance = prepare_model(config, run, offline=True, record_result=False)
+    import torch
+    torch.manual_seed(0)
+    started = time.perf_counter()
+    model = load_frozen_model(config, device)
     size = config["model"]["smoke_image_size"]
     load_seconds = time.perf_counter() - started
     x = torch.zeros((1, 3, size, size), device=device, dtype=torch.float32)

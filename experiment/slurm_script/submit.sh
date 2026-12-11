@@ -1,12 +1,12 @@
 #!/bin/bash
-#SBATCH --job-name=cvml-prepare
+#SBATCH --job-name=cvml-experiment
 #SBATCH --qos=own
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-gpu=8
 #SBATCH --mem=16G
-#SBATCH --time=04:00:00
+#SBATCH --time=12:00:00
 #SBATCH --export=NONE
 #SBATCH --chdir=/home/nas_main/youngwoo/home/inki/cvml/CVML_Final/experiment
 #SBATCH --output=/home/nas_main/youngwoo/home/inki/cvml/CVML_Final/experiment/slurm_log/%x-%j.out
@@ -19,6 +19,7 @@ EXPERIMENT_DIR="/home/nas_main/youngwoo/home/inki/cvml/CVML_Final/experiment"
 CONDA_BASE="/home/nas_main/youngwoo/.miniconda3"
 CONDA_ENV="r-self2"
 CONFIG_PATH="${1:-configs/server.json}"
+EXPERIMENT_MODE="full"  # full | pilot (train/val only) | prepare (download + smoke)
 
 if [[ -z "${SLURM_JOB_ID:-}" ]]; then
   echo 'sbatch slurm_script/submit.sh [configs/server.json]로 제출하세요.' >&2
@@ -47,9 +48,10 @@ CONDA_NO_PLUGINS=true conda activate "$CONDA_BASE/envs/$CONDA_ENV"
 set -u
 
 export PYTHONUNBUFFERED=1
-export OMP_NUM_THREADS="${SLURM_CPUS_PER_GPU:-1}"
+export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS="$OMP_NUM_THREADS"
 export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS"
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
 
 printf 'Slurm job: %s\nConda: %s\nPython: %s\nConfig: %s\n' \
   "$SLURM_JOB_ID" "$CONDA_PREFIX" "$(command -v python)" "$CONFIG_PATH"
@@ -66,10 +68,25 @@ export_results() {
   exit "$status"
 }
 trap export_results EXIT
+trap 'exit 143' TERM
 
-# One preparation job: environment -> CUDA -> data -> model -> forward.
+# Reuse the prepared datasets and backbone; run-experiment verifies them offline.
 python run.py --config "$CONFIG_PATH" setup
 python run.py --config "$CONFIG_PATH" doctor --require-cuda
-python run.py --config "$CONFIG_PATH" prepare-data
-python run.py --config "$CONFIG_PATH" prepare-model
-python run.py --config "$CONFIG_PATH" smoke-model --device cuda:0
+case "$EXPERIMENT_MODE" in
+  prepare)
+    python run.py --config "$CONFIG_PATH" prepare-data
+    python run.py --config "$CONFIG_PATH" prepare-model
+    python run.py --config "$CONFIG_PATH" smoke-model --device cuda:0
+    ;;
+  full)
+    python run.py --config "$CONFIG_PATH" run-experiment --device cuda:0
+    ;;
+  pilot)
+    python run.py --config "$CONFIG_PATH" run-experiment --device cuda:0 --pilot
+    ;;
+  *)
+    echo 'EXPERIMENT_MODE는 full, pilot 또는 prepare이어야 합니다.' >&2
+    exit 2
+    ;;
+esac

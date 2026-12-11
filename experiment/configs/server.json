@@ -24,6 +24,21 @@
     "dtd_partition": 1,
     "image_validation": "all"
   },
+  "experiment": {
+    "image_size": 224,
+    "background_pairs": 4,
+    "seeds": [20261211, 20261212, 20261213],
+    "batch_size": 128,
+    "num_workers": 4,
+    "cpu_threads": 2,
+    "feature_checkpoint_batches": 8,
+    "head_norms": [1.0, 2.0, 4.0, 8.0, 16.0],
+    "lambdas": [0.0, 0.1, 1.0, 10.0, 100.0],
+    "head_max_iter": 250,
+    "head_history_size": 20,
+    "bootstrap_samples": 1000,
+    "bootstrap_confidence": 0.95
+  },
   "model": {
     "name": "dinov2_vits14",
     "repo_commit": "e1277af2ba9496fbadf7aec6eba56e8d882d1e35",
