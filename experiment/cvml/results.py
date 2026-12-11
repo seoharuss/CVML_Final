@@ -76,7 +76,8 @@ def export_runs(config, run_ids=None, export_all=False):
     exports = resolve_path(config["paths"]["exports"])
     exports.mkdir(parents=True, exist_ok=True)
     tag = utc_now().replace(":", "").replace("-", "").replace("+", "_")
-    prefix = "experiment" if any(r["stage"] == "run-experiment" and r["run_id"] in selected for r in records) else "preparation"
+    stages = {record["stage"] for record in records if record["run_id"] in selected}
+    prefix = "convergence" if "check-convergence" in stages else "experiment" if "run-experiment" in stages else "preparation"
     destination = exports / f"{prefix}_{tag}_{uuid.uuid4().hex[:6]}.tar.gz"
     partial = destination.with_name(destination.name + ".part")
     with tarfile.open(partial, "w:gz") as archive:

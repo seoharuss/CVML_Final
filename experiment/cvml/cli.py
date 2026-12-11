@@ -49,6 +49,10 @@ def parser():
     experiment = sub.add_parser("run-experiment", help="고정 특징 분류기 학습·배경 교체 평가")
     experiment.add_argument("--device", default="cuda:0", choices=("cuda:0", "cpu"))
     experiment.add_argument("--pilot", action="store_true", help="작은 train/val 부분집합만 검사; test 미평가")
+    convergence = sub.add_parser("check-convergence", help="기존 train/val 특징으로 분류기 반복 상한 비교; test 미평가")
+    convergence.add_argument("--device", default="cuda:0", choices=("cuda:0", "cpu"))
+    convergence.add_argument("--reference-run", required=True, help="비교할 완료된 run-experiment 실행 ID")
+    convergence.add_argument("--iteration-limits", type=int, nargs="+", default=[500, 1000])
     sub.add_parser("list-runs", help="실행 목록과 runs/index.csv 갱신")
     export = sub.add_parser("export", help="분석용 실행 기록을 tar.gz로 묶기")
     choice = export.add_mutually_exclusive_group(required=True)
@@ -92,6 +96,9 @@ def main(argv=None):
                     elif args.stage == "run-experiment":
                         from .experiment import run_experiment
                         run_experiment(config, run, args.device, args.pilot)
+                    elif args.stage == "check-convergence":
+                        from .convergence import run_convergence
+                        run_convergence(config, run, args.device, args.reference_run, args.iteration_limits)
             finally:
                 summarize(config)
         print(f"완료: {run.id}")
