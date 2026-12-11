@@ -8,13 +8,10 @@ __pycache__/
 configs/*.local.json
 validation/*
 !validation/README.md
-data/*
-!data/.gitkeep
-cache/*
-!cache/.gitkeep
-runs/*
-!runs/.gitkeep
-exports/*
-!exports/.gitkeep
-slurm_log/
-tokens/
+# Keep server artifacts and credentials out of Git.
+/slurm_log/
+/runs/
+/data/
+/cache/
+/tokens/
+# exports/ is intentionally tracked for portable result bundles.

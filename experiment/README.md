@@ -27,7 +27,7 @@ sbatch slurm_script/submit.sh
 
 작업 안에서 `r-self2`를 자동 활성화하므로 제출 셸에서 다른 환경이 사용되더라도 worker의 Python은 `r-self2`다. `--export=NONE`을 명시하고 Slurm이 노출한 GPU를 `cuda:0`으로 사용한다. `CUDA_VISIBLE_DEVICES`는 변경하지 않는다. 현재 코드는 eager PyTorch이며 `torch.compile`이나 런타임 CUDA 빌드를 사용하지 않는다.
 
-표준 출력·오류는 `slurm_log/<job-name>-<job-id>.out`과 `.err`에 남는다. 로그 파일은 스크립트 시작 전에 Slurm이 열기 때문에 **첫 제출 전에 `slurm_log/`를 만들어야 한다.** 이 폴더와 `tokens/`는 Git에서 제외한다.
+표준 출력·오류는 `slurm_log/<job-name>-<job-id>.out`과 `.err`에 남는다. 로그 파일은 스크립트 시작 전에 Slurm이 열기 때문에 **첫 제출 전에 `slurm_log/`를 만들어야 한다.** 서버의 `slurm_log/`, `runs/`, `data/`, `cache/`, `tokens/`는 Git에서 제외한다. 로컬 전달용 `exports/`의 압축 파일과 SHA256 파일은 Git에 포함한다.
 
 ```bash
 # 서버별 설정 파일로 직접 제출
@@ -54,15 +54,15 @@ experiment/
 ├── configs/server.json      # 경로·분할·모델 설정
 ├── requirements/            # 고정 패키지 버전
 ├── tests/                   # 분할·무결성·실패 기록·이동 실행 검증
-├── data/
+├── data/                    # 서버에만 보존 (Git 제외)
 │   ├── archives/            # 공식 checksum을 검사한 원본 archive
 │   ├── datasets/            # Pet, DTD의 실제 파일
 │   └── manifests/<해시>/    # 고정 분할 목록·파일 해시·품종별 수
-├── cache/
+├── cache/                   # 서버에만 보존 (Git 제외)
 │   ├── archives/            # commit을 고정한 DINO 소스 archive
 │   ├── repositories/        # 해당 commit의 코드
 │   └── weights/             # 사전학습 가중치
-├── runs/<실행ID>/           # 단계별 설정·코드·환경·로그·결과
+├── runs/<실행ID>/           # 단계별 설정·코드·환경·로그·결과 (Git 제외)
 │   ├── run.json             # 명령·상태·시작/종료 UTC·실제 경과 시간
 │   ├── config.json          # 실행 당시 설정 사본
 │   ├── code/                # 독립적으로 보존한 코드·문서 사본
@@ -73,7 +73,7 @@ experiment/
 │   ├── artifacts/           # 환경 점검·분할 사본·데이터/모델 출처
 │   └── results/summary.json # 현재 단계의 준비 결과, 정확도 수치 아님
 ├── runs/index.csv           # 어느 실행이 무엇을 했는지 한눈에 확인
-└── exports/                 # 로컬로 가져올 tar.gz와 SHA256
+└── exports/                 # Git 추적: 로컬로 전달할 tar.gz와 SHA256
 ```
 
 실행 ID는 `UTC시각_명령_무작위ID`다. 재실행은 새 폴더를 생성하므로 이전 성공·실패 로그를 덮어쓰지 않는다. 공유 데이터·모델은 재사용하고, 각 실행은 설정과 사용한 파일의 해시를 보존한다. 분할 manifest는 경로가 상대경로이므로 서버 위치가 바뀌어도 source를 추적할 수 있다.
@@ -147,7 +147,7 @@ python run.py export --all
 python run.py export --run-id 실제_실행ID
 ```
 
-**tar.gz와 `.sha256` 두 파일만 이 프로젝트의 `experiment/exports/`로 가져오면 된다.** 데이터 원본·모델 가중치·Conda 환경 자체는 묶지 않는다. 묶음 안에는 실행별 코드·설정·환경·로그·분할 사본과 파일별 SHA256이 있다. 이 기록을 보고 서버 준비 결과를 검토한 뒤 파일럿을 구현한다. 아직 정확도 결과는 생성되지 않는다. 내보내기는 활성화한 `r-self2`의 Python으로 실행한다. Slurm 자체의 오류를 분석하려면 `slurm_log/`의 해당 job 로그도 함께 가져온다.
+**`exports/`의 tar.gz와 `.sha256` 두 파일을 Git에 커밋·푸시해 전달한다.** 로컬에서 `git pull --ff-only`하면 이 프로젝트의 `experiment/exports/`로 함께 내려받는다. 원본 `slurm_log/`, `runs/`, `data/`, `cache/`는 서버에 보존하고 Git에 올리지 않는다. 압축 묶음에는 실행별 코드·설정·환경·로그·분할의 사본과 파일별 SHA256이 있으며, 데이터 원본·모델 가중치·Conda 환경 자체는 묶지 않는다. 이 기록을 보고 서버 준비 결과를 검토한 뒤 파일럿을 구현한다. 아직 정확도 결과는 생성되지 않는다. 내보내기는 활성화한 `r-self2`의 Python으로 실행한다. Slurm 자체의 오류를 분석하려면 `slurm_log/`의 해당 job 로그를 별도로 가져온다.
 
 ## 7. 실패와 재실행
 
