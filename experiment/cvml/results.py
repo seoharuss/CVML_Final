@@ -42,7 +42,7 @@ def summarize(config):
     return records
 
 
-def export_runs(config, run_ids=None, export_all=False):
+def export_runs(config, run_ids=None, export_all=False, job_id=None):
     root = resolve_path(config["paths"]["runs"])
     records = summarize(config)
     selected = set(run_ids or [])
@@ -50,6 +50,16 @@ def export_runs(config, run_ids=None, export_all=False):
     if export_all:
         selected = {r["run_id"] for r in records if r["status"] != "running"}
         skipped = [r["run_id"] for r in records if r["status"] == "running"]
+    if job_id is not None:
+        if run_ids or export_all:
+            raise ValueError("job-id는 다른 export 선택 옵션과 함께 사용할 수 없습니다.")
+        matching = []
+        for record in records:
+            environment_path = root / record["run_id"] / "environment.json"
+            if environment_path.is_file() and str(json.loads(environment_path.read_text()).get("slurm", {}).get("SLURM_JOB_ID")) == str(job_id):
+                matching.append(record)
+        selected = {record["run_id"] for record in matching if record["status"] != "running"}
+        skipped = [record["run_id"] for record in matching if record["status"] == "running"]
     if not selected:
         raise ValueError("내보낼 종료된 실행이 없습니다. --run-id ID 또는 --all을 지정하세요.")
     files = {}
@@ -72,12 +82,15 @@ def export_runs(config, run_ids=None, export_all=False):
                 "skipped_running_run_ids": skipped,
                 "files": {**{name: digest_file(path) for name, path in files.items()},
                           **{name: hashlib.sha256(payload).hexdigest() for name, payload in generated.items()}},
-                "excludes": ["raw datasets", "backbone weights", "venv", "shared feature caches"]}
+                "excludes": ["full raw datasets (selected qualitative samples may be included)", "backbone weights", "venv", "shared feature caches"],
+                "slurm_job_scope": str(job_id) if job_id is not None else None}
     exports = resolve_path(config["paths"]["exports"])
     exports.mkdir(parents=True, exist_ok=True)
     tag = utc_now().replace(":", "").replace("-", "").replace("+", "_")
     stages = {record["stage"] for record in records if record["run_id"] in selected}
     prefix = "convergence" if "check-convergence" in stages else "experiment" if "run-experiment" in stages else "preparation"
+    if "evaluate-frozen" in stages:
+        prefix = "final_evaluation"
     for run_id in selected:
         summary_path = root / run_id / "results/summary.json"
         if summary_path.is_file() and json.loads(summary_path.read_text()).get("finalization_status") == "evaluated":

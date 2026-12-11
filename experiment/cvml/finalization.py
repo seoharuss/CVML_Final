@@ -124,8 +124,27 @@ def validate_final_lock(run, reference, lock_sha):
     lock = _json(lock_path)
     decision_path = run.path / "artifacts/finalization_decision.json"
     decision = _json(decision_path)
-    if digest_file(decision_path) != lock["decision_sha256"] or not decision["eligible"]:
-        raise ValueError("Final stability decision changed or did not pass")
+    if digest_file(decision_path) != lock["decision_sha256"]:
+        raise ValueError("Final stability decision changed")
+    if not decision["eligible"]:
+        authorization = lock.get("authorization", {})
+        acceptance_path = run.path / "artifacts/convergence_acceptance.json"
+        if (run.record["stage"] != "evaluate-frozen"
+                or authorization.get("mode") != "user_accepted_unresolved_convergence"
+                or not acceptance_path.is_file()
+                or digest_file(acceptance_path) != authorization.get("acceptance_sha256")):
+            raise ValueError("Final stability decision did not pass and has no explicit acceptance")
+        acceptance = _json(acceptance_path)
+        expected_heads = {seed: {method: entry["selected_head_sha256"] for method, entry in methods.items()}
+                          for seed, methods in lock["seeds"].items()}
+        if (acceptance.get("accepted_unresolved_convergence") is not True
+                or acceptance.get("evaluation_only") is not True
+                or acceptance.get("training_permitted") is not False
+                or acceptance.get("head_budget") != lock["final_iteration_limit"]
+                or acceptance.get("source_decision_sha256") != lock["decision_sha256"]
+                or acceptance.get("head_source_run") != lock.get("head_source_run")
+                or acceptance.get("selected_head_sha256") != expected_heads):
+            raise ValueError("Explicit convergence acceptance does not match the locked heads/decision")
     if (decision["final_budget"] != lock["final_iteration_limit"]
             or lock["final_iteration_limit"] != reference["limits"][-1]
             or hash_json(_json(run.path / "config.json")) != lock["config_sha256"]):
@@ -156,7 +175,7 @@ def load_locked_test_cache(config, run, reference, seed, lock_sha):
     return _load_recorded_cache(config, reference, seed, "test")
 
 
-def evaluate_locked_heads(config, run, device, reference, lock_sha):
+def evaluate_locked_heads(config, run, device, reference, lock_sha, qualitative_writer=None):
     settings, classes = reference["settings"], reference["classes"]
     output = run.path / "results/final_test"
     populations, rows, class_rows, references = {}, [], [], {}
@@ -167,7 +186,7 @@ def evaluate_locked_heads(config, run, device, reference, lock_sha):
         cache = load_locked_test_cache(config, run, reference, seed, lock_sha)
         _dataset_artifacts(run, seed, "test", cache, references)
         run.event("feature_cache_reused", seed=seed, split="test", cache_key=cache["key"], read_only=True, after_final_lock=True)
-        predictions, sources = [], []
+        predictions, sources, by_method = [], [], {}
         for method, (family, foreground_only, _) in METHODS.items():
             entry = lock["seeds"][str(seed)][method]
             path = _safe_head_path(run, entry["selected_head"])
@@ -177,12 +196,16 @@ def evaluate_locked_heads(config, run, device, reference, lock_sha):
                 head = {key: values[key].copy() for key in ("weight", "bias")}
             x, y, indices = family_features(cache, family, foreground_only)
             prediction = predict_head(head, x, y, device)
+            if qualitative_writer is not None:
+                by_method[method] = {"indices": indices, "labels": y, "prediction": prediction}
             scores = source_scores(prediction)
             metrics = metrics_from_scores(scores, y, len(classes))
             intervals = bootstrap_scores(scores, y, len(classes), settings["bootstrap_samples"],
                                          settings["bootstrap_confidence"], (seed + 1729) % 2**32)
             rows.append({"seed": seed, "split": "test", "method": method, "result_role": "final_test",
                          "head_max_iter": lock["final_iteration_limit"],
+                         "head_source_run": lock.get("head_source_run", run.id),
+                         "convergence_status": "unresolved_user_accepted" if lock.get("authorization") else "stability_policy_passed",
                          "population": "common_foreground" if foreground_only else "full", "sources": len(y),
                          "radius": entry["radius"], "lambda": entry["lambda"], **metrics,
                          **{name + suffix: intervals[name][side] for name in METRICS
@@ -199,6 +222,8 @@ def evaluate_locked_heads(config, run, device, reference, lock_sha):
         directory = output / f"seed_{seed}/test"
         write_csv(directory / "predictions.csv", itertools.chain.from_iterable(predictions), PREDICTION_FIELDS)
         write_csv(directory / "per_source.csv", itertools.chain.from_iterable(sources), SOURCE_FIELDS)
+        if qualitative_writer is not None:
+            qualitative_writer.collect(seed, cache, by_method, lock)
     _check_snapshot(run)
     validate_final_lock(run, reference, lock_sha)
     aggregate, paired = _aggregate_populations(populations, len(classes), settings)
@@ -210,9 +235,16 @@ def evaluate_locked_heads(config, run, device, reference, lock_sha):
               "final_iteration_limit": lock["final_iteration_limit"], "selection_lock_sha256": lock_sha,
               "reference_250_run": reference["id"], "seeds": settings["seeds"],
               "test_evaluated": True, "test_features_reused": True, "aggregate": aggregate, "paired_comparisons": paired,
+              "head_source_run": lock.get("head_source_run", run.id),
+              "convergence_status": "unresolved_user_accepted" if lock.get("authorization") else "stability_policy_passed",
+              "authorization_mode": lock.get("authorization", {}).get("mode", "stability_policy_passed"),
               "caveats": ["ground-truth trimaps at train and test", "synthetic backgrounds",
                           "source confidence intervals condition on the fixed training seeds",
                           "the earlier +0.160 percentage-point result belongs to the 250-iteration reference"]}
+    if lock.get("authorization"):
+        result["caveats"].append("Unresolved convergence was explicitly accepted; this evaluation does not certify convergence.")
+    if qualitative_writer is not None:
+        result["qualitative"] = qualitative_writer.finalize()
     write_json(output / "summary.json", result)
     return result
 

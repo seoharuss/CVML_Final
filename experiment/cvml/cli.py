@@ -59,11 +59,19 @@ def parser():
     convergence.add_argument("--objective-atol", type=float, default=1e-7)
     convergence.add_argument("--validation-atol", type=float, default=0.001, help="검증 점수 허용 변화, 0~1 단위")
     convergence.add_argument("--projected-gradient-tol", type=float, default=1e-5)
+    frozen = sub.add_parser("evaluate-frozen", help="저장된 head만 고정해 추가 학습 없이 test·정성 분석 평가")
+    frozen.add_argument("--device", default="cuda:0", choices=("cuda:0", "cpu"))
+    frozen.add_argument("--source-run", required=True, help="평가할 head가 저장된 완료된 수렴 진단 실행 ID")
+    frozen.add_argument("--head-budget", type=int, default=4000)
+    frozen.add_argument("--accept-unresolved-convergence", action="store_true", help="미통과 수렴 판정을 보존하고 해당 head의 평가를 명시적으로 수용")
+    frozen.add_argument("--qualitative-per-class", type=int, default=1)
+    frozen.add_argument("--qualitative-disagreements", type=int, default=3, help="seed마다 양방향 불일치 예시를 각각 최대 N개 추가")
     sub.add_parser("list-runs", help="실행 목록과 runs/index.csv 갱신")
     export = sub.add_parser("export", help="분석용 실행 기록을 tar.gz로 묶기")
     choice = export.add_mutually_exclusive_group(required=True)
     choice.add_argument("--all", action="store_true", help="종료된 모든 실행")
     choice.add_argument("--run-id", action="append", help="반환할 실행 ID; 여러 번 지정 가능")
+    choice.add_argument("--job-id", help="해당 Slurm job에서 생성된 종료 실행만 반환")
     return p
 
 
@@ -77,7 +85,7 @@ def main(argv=None):
                 print(record["run_id"], record["stage"], record["status"], record["elapsed_seconds"])
             return 0
         if args.stage == "export":
-            export_runs(config, args.run_id, args.all)
+            export_runs(config, args.run_id, args.all, args.job_id)
             return 0
         with preparation_lock():
             run = Run(resolve_path(config["paths"]["runs"]), args.stage, config,
@@ -109,6 +117,11 @@ def main(argv=None):
                                   "projected_gradient_tol": args.projected_gradient_tol} if args.finalize_test else None
                         run_convergence(config, run, args.device, args.reference_run, args.iteration_limits,
                                         args.history_run, policy)
+                    elif args.stage == "evaluate-frozen":
+                        from .frozen_evaluation import run_frozen_evaluation
+                        run_frozen_evaluation(config, run, args.device, args.source_run, args.head_budget,
+                                              args.accept_unresolved_convergence, args.qualitative_per_class,
+                                              args.qualitative_disagreements)
             finally:
                 summarize(config)
         print(f"완료: {run.id}")

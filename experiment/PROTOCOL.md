@@ -89,3 +89,11 @@ W gradient를 클래스 방향으로 중심화한 뒤 W의 방사 방향 성분�
 모든 head가 통과한 경우에만 전체 18개 head·공통 예산·설정·해시를 잠근 뒤 기존 test 특징 캐시로 6개 방법을 재평가한다. 미통과 시 test를 보류하고 매개화와 종료 조건 점검 자료를 저장하며 자동 예산 확장은 하지 않는다. 최종 결과는 `results/final_test/`와 `exports/final_evaluation_*.tar.gz`로 구분한다. 기존 250회 실험의 +0.160%p를 최종 수치로 재사용하지 않는다.
 
 공식 자료: [DINOv2](https://github.com/facebookresearch/dinov2), [Oxford-IIIT Pet](https://www.robots.ox.ac.uk/~vgg/data/pets/), [DTD](https://www.robots.ox.ac.uk/~vgg/data/dtd/).
+
+## 사용자 수용에 따른 저장 head 평가
+
+4,000회 진단은 설정·목적값·검증 성능이 안정됐지만 4개 head의 projected gradient 기준을 통과하지 못했다. 이 `eligible=false` 판정과 기준은 보존한다. 이후 사용자는 저장된 4,000회 선택 head 18개를 추가 학습 없이 평가하도록 명시적으로 요청했다.
+
+별도 `evaluate-frozen --accept-unresolved-convergence` 경로에서만 이 수용을 허용한다. 원래 판정을 통과로 바꾸지 않으며, 수용 기록을 기존 판정·18개 고정 head의 SHA256에 연결한다. 전체 seed·방법의 head를 잠근 뒤 기존 test 특징 캐시만으로 평가한다. 수렴 완료나 전역 최적성을 주장하지 않고 `unresolved_user_accepted` 상태를 지표·메타데이터에 보존한다. 기존 자동 수렴 판정 경로의 차단 조건은 변경하지 않는다.
+
+정성 자료는 모델 해상도의 실제 원본/배경 교체 입력과 원시/색상 trimap, 정답·예측·확률을 포함한다. 품종별 source ID 순 고정 표본과 사후에 명시적으로 표시한 양방향 공분산/증강 불일치 사례를 구분한다. 정성 표본은 모델·예산 선택이나 전체 성능 추정에 사용하지 않는다. 정성 이미지 파일을 생성하기 전에 원본 파일 해시를 확인하며, 캐시와 다른 입력을 대신 제시하지 않는다.

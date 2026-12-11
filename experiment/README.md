@@ -172,3 +172,30 @@ sbatch slurm_script/submit_convergence.sh
 `objective_delta`는 현재 값에서 이전 값을 뺀 값이다. 같은 노름·규제 계수에서 감소가 개선이며, 설정이 다른 목적값은 직접 비교하지 않는다. 정확도 CSV 단위는 0~1이다. 새 최종 테스트 결과에는 `head_max_iter=4000`과 `result_role=final_test`가 명시된다. **기존 +0.160%p는 250회 실험 수치이며 최종 결과로 옮겨 쓰지 않는다.**
 
 종료 시 최종 test까지 완료하면 `exports/final_evaluation_*.tar.gz`, 안정성 미통과로 진단만 완료하면 `exports/convergence_*.tar.gz`와 각각의 `.sha256`을 만든다. `export --all`이므로 이전 준비·실험 기록도 포함한다. 원본 데이터·DINO 가중치·특징 캐시·토큰은 포함하지 않는다. 기존 run/exports는 덮어쓰지 않는다.
+
+## 저장된 4,000회 head의 평가 전용 작업
+
+```bash
+mkdir -p slurm_log
+sbatch slurm_script/submit_final_evaluation.sh
+```
+
+이 작업은 `20261211T065558576360Z_check-convergence_d7ba36`에 저장된 **4,000회 상한의 선택 head 18개**를 그대로 복사·고정해 6개 방법을 test 평가한다. 분류기 학습·설정 재선택·DINO 로딩·특징 재추출은 수행하지 않는다. r-self2, GPU 1장, CPU 8개, 메모리 16G, 최대 30분이며 기존 test 특징 캐시 3개를 읽기 전용으로 재사용한다.
+
+원래 수렴 판정의 `eligible=false`와 4개 gradient 기준 미달 기록을 변경하지 않는다. 사용자가 이 상태의 평가를 명시적으로 요청했으므로 새 `evaluate-frozen --accept-unresolved-convergence` 경로를 사용한다. 해당 플래그 없이는 미통과 head를 평가할 수 없다. 기존 `check-convergence --finalize-test`의 자동 차단은 그대로 유지한다.
+
+`artifacts/convergence_acceptance.json`에는 사용자 수용·추가 학습 금지·기존 판정 해시·18개 head 해시를 기록한다. `frozen_head_manifest.json`과 `final_selection_lock.json`으로 모든 seed/방법을 test 접근 전에 고정한다. 새 run에는 원래 수렴 진단의 사본과 source 파일 해시도 보존한다. 출력 지표에는 `head_max_iter=4000`, `convergence_status=unresolved_user_accepted`가 명시되며 수렴 완료를 주장하지 않는다.
+
+전체 test 결과는 `results/final_test/`의 통합 지표·짝 비교·품종별/사진별 결과·예측 CSV에 저장한다. 기존 250회 결과와 별도 run이므로 +0.160%p를 새 결과에 재사용하지 않는다.
+
+정성 자료는 `results/qualitative/`에 함께 생성한다.
+
+- 각 seed에서 품종별 유효 전경 source 1개를 source ID 순으로 선택한다.
+- 공분산 방법이 맞히고 증강이 틀린 사례와 그 반대 사례를 각각 최대 3개 추가한다. 이 사례들은 사후 정성 예시이며 전체 성능 추정이나 head 선택에 사용하지 않는다.
+- 예시마다 원본 입력 PNG, 같은 합성 쌍의 배경 교체 입력 PNG 2개, 원시 trimap PNG, 색상 trimap PNG를 저장한다. 해상도는 실제 모델 입력과 같은 224×224다.
+- 정답 품종과 6개 방법의 예측·정답 여부·확률·NLL·donor·head 해시를 `example.json`, 개별/통합 `predictions.csv`에 저장한다.
+- 로컬에서 `gallery.html`을 열면 이미지·마스크·정답·예측을 비교할 수 있다. 원시 mask는 1=전경, 2=배경, 3=보존 경계다.
+
+정성 이미지의 원본 Pet/DTD/trimap 파일은 캐시 생성 당시 manifest의 SHA256과 대조한다. 입력이 없거나 달라졌다면 해당 예시는 생성하지 않고 `manifest.json`의 오류 목록에 기록한다. test 캐시 기반 지표는 계속 계산하며, 정성 자료 상태는 `complete` 또는 `partial`로 명시한다.
+
+종료 시 **이번 Slurm job의 setup·doctor·evaluate-frozen 기록만** `exports/final_evaluation_*.tar.gz`와 `.sha256`으로 묶는다. 이전 전체 실행을 중복 포장하지 않으며, 비교에 필요한 수렴 진단·고정 head는 새 run 안에 포함한다. 전체 원본 데이터·DINO 가중치·전체 특징 캐시·토큰은 제외하고, 사용자가 요청한 선택된 정성 이미지 표본만 포함한다.
