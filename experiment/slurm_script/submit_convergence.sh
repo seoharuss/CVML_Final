@@ -19,7 +19,13 @@ CONDA_BASE="/home/nas_main/youngwoo/.miniconda3"
 CONDA_ENV="r-self2"
 CONFIG_PATH="${1:-configs/server.json}"
 REFERENCE_RUN="20261211T041419583389Z_run-experiment_67c385"
-ITERATION_LIMITS=(500 1000)  # Compare both budgets with the recorded 250-iteration run.
+HISTORY_RUN="20261211T053051266737Z_check-convergence_06848c"
+ITERATION_LIMITS=(2000 4000)  # One bounded extension; no automatic further submissions.
+# Final test requires all 18 selected heads to pass these train/val-only checks.
+OBJECTIVE_RTOL=0.001
+OBJECTIVE_ATOL=1e-7
+VALIDATION_ATOL=0.001  # 0.1 percentage point in the original/background macro mean.
+PROJECTED_GRADIENT_TOL=1e-5
 
 if [[ -z "${SLURM_JOB_ID:-}" ]]; then
   echo 'sbatch slurm_script/submit_convergence.sh [configs/server.json]로 제출하세요.' >&2
@@ -51,8 +57,8 @@ export MKL_NUM_THREADS="$OMP_NUM_THREADS"
 export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS"
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 
-printf 'Slurm job: %s\nConda: %s\nReference: %s\nIteration limits: %s\n' \
-  "$SLURM_JOB_ID" "$CONDA_PREFIX" "$REFERENCE_RUN" "${ITERATION_LIMITS[*]}"
+printf 'Slurm job: %s\nConda: %s\nReference: %s\nHistory: %s\nIteration limits: %s\n' \
+  "$SLURM_JOB_ID" "$CONDA_PREFIX" "$REFERENCE_RUN" "$HISTORY_RUN" "${ITERATION_LIMITS[*]}"
 
 export_results() {
   local status="$?"
@@ -70,6 +76,9 @@ trap 'exit 143' TERM
 
 python run.py --config "$CONFIG_PATH" setup
 python run.py --config "$CONFIG_PATH" doctor --require-cuda
-# No backbone loading, feature extraction, or test evaluation in this job.
+# Reuse features; access test only after the train/val stability decision and head lock.
 python run.py --config "$CONFIG_PATH" check-convergence --device cuda:0 \
-  --reference-run "$REFERENCE_RUN" --iteration-limits "${ITERATION_LIMITS[@]}"
+  --reference-run "$REFERENCE_RUN" --history-run "$HISTORY_RUN" \
+  --iteration-limits "${ITERATION_LIMITS[@]}" --finalize-test \
+  --objective-rtol "$OBJECTIVE_RTOL" --objective-atol "$OBJECTIVE_ATOL" \
+  --validation-atol "$VALIDATION_ATOL" --projected-gradient-tol "$PROJECTED_GRADIENT_TOL"

@@ -14,12 +14,14 @@ import numpy as np
 import torch
 
 import test_experiment as fixtures
-from cvml.common import ROOT, digest_file, hash_json, write_json
-from cvml.convergence import execute_convergence, load_recorded_features, prepare_reference
+from cvml.common import ROOT, digest_file, hash_json, write_json, write_npz
+from cvml.convergence import execute_convergence, load_recorded_features, prepare_history, prepare_reference
 from cvml.evaluation import write_csv
 from cvml.experiment import execute_experiment
 from cvml.results import export_runs
 from cvml.tracking import Run
+from cvml.finalization import (DEFAULT_POLICY, load_locked_test_cache, projected_stationarity,
+                               stability_decision)
 
 
 class ConvergenceTest(unittest.TestCase):
@@ -148,8 +150,135 @@ class ConvergenceTest(unittest.TestCase):
             calls = log.read_text().splitlines()
             self.assertEqual([line.split(str(config) + " ", 1)[1].split()[0] for line in calls],
                              ["setup", "doctor", "check-convergence", "export"])
-            self.assertIn("--iteration-limits 500 1000", calls[2])
+            self.assertIn("--iteration-limits 2000 4000", calls[2])
+            self.assertIn("--history-run", calls[2])
+            self.assertIn("--finalize-test", calls[2])
             self.assertTrue(all(line.startswith(str(conda / "envs/r-self2") + "|") for line in calls))
+
+    def test_history_continues_at_latest_budget_without_repeating_old_fits(self):
+        reference = self.reference()
+        previous = Run(self.config["paths"]["runs"], "check-convergence", self.config, ["CPU history fixture"])
+        with previous.capture():
+            execute_convergence(self.config, previous, "cpu", reference)
+        continued = prepare_reference(self.config, self.baseline.id, [80, 100])
+        history = prepare_history(self.config, continued, previous.id)
+        run = Run(self.config["paths"]["runs"], "check-convergence", self.config, ["CPU continuation fixture"])
+        from cvml.convergence import _fit_candidates
+
+        def checked(*args, **kwargs):
+            self.assertIn(args[8]["head_max_iter"], (80, 100))
+            return _fit_candidates(*args, **kwargs)
+
+        with run.capture(), mock.patch("cvml.convergence._fit_candidates", side_effect=checked):
+            summary = execute_convergence(self.config, run, "cpu", continued, history)
+        self.assertEqual(summary["history_run"], previous.id)
+        with (run.path / "results/fixed_reference_heads.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual({int(row["iteration_limit"]) for row in rows}, {25, 40, 60, 80, 100})
+        self.assertEqual(len(rows), 60)
+        with (run.path / "results/fixed_reference_deltas.csv").open() as stream:
+            changes = list(csv.DictReader(stream))
+        self.assertEqual({row["previous_iteration_limit"] for row in changes if row["iteration_limit"] == "80"}, {"60"})
+
+    def test_final_test_requires_all_seed_heads_locked_and_detects_tampering(self):
+        import cvml.convergence as convergence
+        reference = self.reference()
+        run = Run(self.config["paths"]["runs"], "check-convergence", self.config, ["CPU finalization fixture"])
+        seen = []
+        original_loader = convergence._load_recorded_cache
+
+        def checked(config, ref, seed, split):
+            if split == "test":
+                lock = json.loads((run.path / "artifacts/final_selection_lock.json").read_text())
+                self.assertEqual(set(lock["seeds"]), {"11", "12"})
+                self.assertTrue(all(len(methods) == 6 for methods in lock["seeds"].values()))
+                self.assertEqual(lock["final_iteration_limit"], 60)
+                seen.append(seed)
+            return original_loader(config, ref, seed, split)
+
+        def allowed(*args, **kwargs):
+            decision = stability_decision(*args, **kwargs)
+            # Exercise final evaluation independently of this tiny fixture's convergence.
+            decision["eligible"] = True
+            for check in decision["checks"]:
+                check.update(eligible=True, reasons="")
+            return decision
+
+        with run.capture(), mock.patch("cvml.finalization.stability_decision", side_effect=allowed), \
+                mock.patch("cvml.convergence._load_recorded_cache", side_effect=checked), \
+                mock.patch("cvml.features.extract_features", side_effect=AssertionError("no extraction")), \
+                mock.patch("cvml.model.load_frozen_model", side_effect=AssertionError("no backbone")):
+            summary = execute_convergence(self.config, run, "cpu", reference, finalization_policy=DEFAULT_POLICY)
+        self.assertEqual(seen, [11, 12])
+        self.assertTrue(summary["test_evaluated"] and summary["final_evaluation_complete"])
+        self.assertEqual(summary["final_iteration_limit"], 60)
+        self.assertEqual(summary["feature_caches_reused"], 6)
+        self.assertTrue((run.path / "results/final_test/seed_11/test/predictions.csv").is_file())
+        bundle = export_runs(self.config, [run.id])
+        self.assertTrue(bundle.name.startswith("final_evaluation_"))
+        path = run.path / "results/budget_60/seed_12/heads/fg_covariance.npz"
+        with np.load(path) as values:
+            weight, bias = values["weight"].copy(), values["bias"].copy()
+        weight[0, 0] += 1
+        write_npz(path, weight=weight, bias=bias)
+        with self.assertRaisesRegex(ValueError, "head changed"), \
+                mock.patch("cvml.convergence._load_recorded_cache", side_effect=AssertionError("test must not open")):
+            load_locked_test_cache(self.config, run, reference, 11, summary["final_selection_lock_sha256"])
+
+    def test_unstable_decision_blocks_test_and_writes_solver_review(self):
+        reference = self.reference()
+        run = Run(self.config["paths"]["runs"], "check-convergence", self.config, ["CPU blocked fixture"])
+        def blocked(*args, **kwargs):
+            decision = stability_decision(*args, **kwargs)
+            decision["eligible"] = False
+            decision["checks"][0].update(eligible=False, reasons="fixture_unstable")
+            return decision
+
+        with run.capture(), mock.patch("cvml.finalization.stability_decision", side_effect=blocked), \
+                mock.patch("cvml.finalization.evaluate_locked_heads", side_effect=AssertionError("no test evaluation")):
+            summary = execute_convergence(self.config, run, "cpu", reference, finalization_policy=DEFAULT_POLICY)
+        self.assertFalse(summary["test_evaluated"] or summary["final_evaluation_complete"])
+        self.assertEqual(summary["finalization_status"], "blocked_unstable")
+        self.assertTrue((run.path / "results/parameterization_termination_review.json").is_file())
+        self.assertFalse((run.path / "artifacts/final_selection_lock.json").exists())
+        self.assertFalse((run.path / "results/final_test").exists())
+
+
+class FinalizationPolicyTest(unittest.TestCase):
+    def test_projected_gradient_removes_constant_isotropic_penalty(self):
+        radius = 2.0
+        weight = np.array([[np.sqrt(2), 0, 0, 0], [-np.sqrt(2), 0, 0, 0]])
+        head = {"weight": weight, "bias": np.zeros(2)}
+        features = np.zeros((4, 3, 4), dtype=np.float32)
+        labels = np.array([0, 1, 0, 1])
+        result = projected_stationarity(head, features, labels, np.eye(4), radius, 0.5, "cpu")
+        self.assertAlmostEqual(result["objective"], np.log(2) + .5)
+        self.assertLess(result["projected_gradient_max"], 1e-12)
+        head["bias"] = np.array([.5, -.5])
+        result = projected_stationarity(head, features, labels, np.eye(4), radius, .5, "cpu")
+        self.assertGreater(result["centered_bias_gradient_max"], .1)
+
+    def test_gate_requires_settings_objective_validation_and_stationarity(self):
+        key = (11, "fg_augmentation")
+        previous = {key: {"radius": 2., "lambda": 0., "objective": .1,
+                          "validation_score": .9, "gradient_max": .01, "iteration_limit_reached": True,
+                          "iterations": 2000, "evaluations": 2010}}
+        current = {key: {**previous[key], "objective": .09999, "validation_score": .9005}}
+        diagnostics = [{"iteration_limit": budget, "seed": 11, "method": key[1], "projected_gradient_max": 1e-6}
+                       for budget in (2000, 4000)]
+        self.assertTrue(stability_decision(previous, current, diagnostics, 2000, 4000, DEFAULT_POLICY)["eligible"])
+        for change, reason in (({"lambda": .1}, "selected_settings_changed"),
+                               ({"objective": .08}, "objective_not_stable"),
+                               ({"validation_score": .91}, "validation_not_stable")):
+            altered = {key: {**current[key], **change}}
+            decision = stability_decision(previous, altered, diagnostics, 2000, 4000, DEFAULT_POLICY)
+            self.assertFalse(decision["eligible"])
+            self.assertIn(reason, decision["checks"][0]["reasons"])
+        diagnostics[-1]["projected_gradient_max"] = .001
+        self.assertFalse(stability_decision(previous, current, diagnostics, 2000, 4000, DEFAULT_POLICY)["eligible"])
+        diagnostics[-1]["projected_gradient_max"] = float('nan')
+        with self.assertRaises(ValueError):
+            stability_decision(previous, current, diagnostics, 2000, 4000, DEFAULT_POLICY)
 
 
 if __name__ == "__main__":

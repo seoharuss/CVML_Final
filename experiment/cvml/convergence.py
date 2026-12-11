@@ -30,6 +30,24 @@ def candidate_key(row):
     return int(row["seed"]), row["method"], float(row["radius"]), float(row["lambda"])
 
 
+def read_records(path):
+    with Path(path).open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    for row in rows:
+        for key in ("iteration_limit", "seed", "train_sources", "train_occurrences", "iterations", "evaluations"):
+            if key in row:
+                row[key] = int(row[key])
+        for key in ("radius", "lambda", "seconds", *FIT_FIELDS):
+            if key in row and key not in ("iterations", "evaluations", "iteration_limit_reached"):
+                row[key] = float(row[key])
+        for key in ("iteration_limit_reached", "reused"):
+            if key in row:
+                if row[key] not in ("True", "False"):
+                    raise ValueError("Invalid reference boolean")
+                row[key] = row[key] == "True"
+    return rows
+
+
 def prepare_reference(config, reference_id, iteration_limits):
     if Path(reference_id).name != reference_id or reference_id in (".", "..") or "\\" in reference_id:
         raise ValueError("reference-run에는 기존 실행 폴더 이름만 지정하세요.")
@@ -59,18 +77,7 @@ def prepare_reference(config, reference_id, iteration_limits):
     manifest = _json(reference / "artifacts/manifests/manifest.json")
     if manifest["fingerprint"] != summary["manifest_fingerprint"]:
         raise ValueError("Reference manifest fingerprint mismatch")
-    with (reference / "results/validation_grid.csv").open(newline="") as stream:
-        grid = list(csv.DictReader(stream))
-    for row in grid:
-        for key in ("seed", "train_sources", "train_occurrences", "iterations", "evaluations"):
-            row[key] = int(row[key])
-        for key in ("radius", "lambda", "seconds", *FIT_FIELDS):
-            if key not in ("iterations", "evaluations", "iteration_limit_reached"):
-                row[key] = float(row[key])
-        for key in ("iteration_limit_reached", "reused"):
-            if row[key] not in ("True", "False"):
-                raise ValueError("Invalid reference boolean")
-            row[key] = row[key] == "True"
+    grid = read_records(reference / "results/validation_grid.csv")
     expected = len(settings["seeds"]) * (4 * len(settings["head_norms"]) + 2 * len(settings["lambdas"]))
     if len(grid) != expected or len({candidate_key(row) for row in grid}) != expected:
         raise ValueError("Reference validation grid is incomplete")
@@ -83,9 +90,57 @@ def prepare_reference(config, reference_id, iteration_limits):
             "classes": classes, "hashes": {name: digest_file(reference / name) for name in files}}
 
 
+def prepare_history(config, reference, history_id):
+    if Path(history_id).name != history_id or history_id in (".", "..") or "\\" in history_id:
+        raise ValueError("history-run에는 완료된 수렴 점검 실행 폴더 이름만 지정하세요.")
+    root = reference["path"].parent
+    directory = root / history_id
+    if directory.is_symlink() or not directory.resolve().is_relative_to(root):
+        raise ValueError("History run must remain inside runs/")
+    record, summary = _json(directory / "run.json"), _json(directory / "results/summary.json")
+    if (record["stage"] != "check-convergence" or record["status"] != "completed"
+            or not summary.get("complete") or summary.get("test_evaluated")
+            or summary["reference_run"] != reference["id"] or _json(directory / "config.json") != config):
+        raise ValueError("History must be a completed train/val diagnostic of the same reference/config")
+    plan = _json(directory / "artifacts/convergence_plan.json")
+    if plan["reference_files_sha256"] != reference["hashes"]:
+        raise ValueError("History reference artifacts changed")
+    code = _json(directory / "code_manifest.json")
+    for name in CRITICAL_CODE:
+        if digest_file(ROOT / "cvml" / name) != code.get("cvml/" + name):
+            raise ValueError("History classifier/evaluation implementation differs")
+    selected = read_records(directory / "results/selection_history.csv")
+    fixed = read_records(directory / "results/fixed_reference_heads.csv")
+    budgets = sorted({row["iteration_limit"] for row in selected})
+    expected = {(seed, method) for seed in reference["settings"]["seeds"] for method in METHODS}
+    for rows in (selected, fixed):
+        for budget in budgets:
+            subset = [row for row in rows if row["iteration_limit"] == budget]
+            if len(subset) != len(expected) or {(row["seed"], row["method"]) for row in subset} != expected:
+                raise ValueError("History has incomplete/duplicate selected head populations")
+    if budgets[-1] >= reference["limits"][0]:
+        raise ValueError("New budgets must be strictly larger than the history budget")
+    files = ["run.json", "config.json", "code_manifest.json", "results/summary.json",
+             "artifacts/convergence_plan.json", "results/fixed_reference_heads.csv", "results/selection_history.csv",
+             "results/fixed_reference_deltas.csv", "results/selection_changes.csv", "results/candidate_deltas.csv"]
+    files += [f"results/validation_grid_{budget}.csv" for budget in budgets]
+    grid = read_records(directory / f"results/validation_grid_{budgets[-1]}.csv")
+    if len(grid) != len(reference["grid"]) or len({candidate_key(row) for row in grid}) != len(grid):
+        raise ValueError("History validation grid is incomplete")
+    return {"path": directory, "id": history_id, "budgets": budgets, "last_budget": budgets[-1],
+            "selected": selected, "fixed": fixed, "grid": grid, "summary": summary,
+            "hashes": {name: digest_file(directory / name) for name in files}}
+
+
 def load_recorded_features(config, reference, seed, split):
     if split not in ("train", "val"):
         raise ValueError("수렴 점검은 train/val 특징만 읽습니다. test는 사용할 수 없습니다.")
+    return _load_recorded_cache(config, reference, seed, split)
+
+
+def _load_recorded_cache(config, reference, seed, split):
+    if split not in ("train", "val", "test"):
+        raise ValueError("Unknown feature split")
     receipt = _json(reference["path"] / f"artifacts/features_{seed}_{split}.json")
     key = receipt["cache_key"]
     if len(key) != 64 or any(character not in "0123456789abcdef" for character in key):
@@ -152,8 +207,11 @@ def _write_rows(path, rows):
         write_csv(path, rows, list(rows[0]))
 
 
-def execute_convergence(config, run, device, reference):
+def execute_convergence(config, run, device, reference, history=None, finalization_policy=None):
     _check_snapshot(run)
+    if finalization_policy is not None:
+        from .finalization import validate_policy
+        finalization_policy = validate_policy(finalization_policy)
     settings, seeds = reference["settings"], reference["settings"]["seeds"]
     baseline_budget = settings["head_max_iter"]
     baseline_selected = {(seed, method): reference["lock"]["seeds"][str(seed)][method]
@@ -165,7 +223,13 @@ def execute_convergence(config, run, device, reference):
             "fixed_reference_heads": "retrain every reference setting as well as repeat the original selection rule",
             "gradient_definition": "maximum absolute gradient of centered-direction and bias parameters at best training objective",
             "gradient_tolerance": 1e-7, "cache_policy": "read-only recorded train/val features; missing/corrupt cache fails",
-            "reference_files_sha256": reference["hashes"]}
+            "reference_files_sha256": reference["hashes"],
+            "history_run": history["id"] if history else None,
+            "history_files_sha256": history["hashes"] if history else {},
+            "finalization_policy": finalization_policy,
+            "test_policy": "read cached test features only after all heads and the final budget are locked"}
+    if finalization_policy is not None and len(reference["limits"]) < 2:
+        raise ValueError("Finalization needs two new budgets for a stability comparison")
     write_json(run.path / "artifacts/convergence_plan.json", plan)
     shutil.copytree(reference["path"] / "artifacts/manifests", run.path / "artifacts/manifests")
     shutil.copy2(reference["path"] / "artifacts/selection_lock.json", run.path / "artifacts/reference_selection_lock.json")
@@ -194,12 +258,29 @@ def execute_convergence(config, run, device, reference):
     fixed_deltas, candidate_deltas, selection_changes, budget_summaries = [], [], [], {}
     previous_fixed, previous_selected, previous_grid = baseline_selected, baseline_selected, baseline_grid
     previous_budget = baseline_budget
+    if history:
+        fixed_history, selected_history = copy.deepcopy(history["fixed"]), copy.deepcopy(history["selected"])
+        previous_budget = history["last_budget"]
+        previous_fixed = {(row["seed"], row["method"]): row for row in fixed_history if row["iteration_limit"] == previous_budget}
+        previous_selected = {(row["seed"], row["method"]): row for row in selected_history if row["iteration_limit"] == previous_budget}
+        previous_grid = {candidate_key(row): row for row in history["grid"]}
+        budget_summaries.update(history["summary"]["budgets"])
+        for name, destination in (("fixed_reference_deltas.csv", fixed_deltas),
+                                  ("selection_changes.csv", selection_changes), ("candidate_deltas.csv", candidate_deltas)):
+            destination.extend(read_records(history["path"] / "results" / name))
+        for budget in history["budgets"]:
+            shutil.copy2(history["path"] / f"results/validation_grid_{budget}.csv", run.path / f"results/validation_grid_{budget}.csv")
+    new_selected, stationarity = {}, []
     cache_root = resolve_path(config["paths"]["cache"]) / "classifiers"
     for budget in reference["limits"]:
         _check_snapshot(run)
         for name, expected in reference["hashes"].items():
             if digest_file(reference["path"] / name) != expected:
                 raise ValueError("Reference artifacts changed during convergence check")
+        if history:
+            for name, expected in history["hashes"].items():
+                if digest_file(history["path"] / name) != expected:
+                    raise ValueError("History artifacts changed during convergence check")
         budget_settings = {**settings, "head_max_iter": budget}
         write_json(run.path / f"artifacts/resolved_experiment_{budget}.json", budget_settings)
         records, fixed, selected = [], {}, {}
@@ -221,6 +302,16 @@ def execute_convergence(config, run, device, reference):
                 selected[key] = entry["selection"]
                 path = run.path / "results" / f"budget_{budget}/seed_{seed}/heads/{method}.npz"
                 write_npz(path, weight=entry["head"]["weight"], bias=entry["head"]["bias"])
+                if finalization_policy is not None:
+                    from .finalization import projected_stationarity
+                    family, foreground_only, original_only = METHODS[method]
+                    x, y, _ = family_features(train, family, foreground_only, original_only)
+                    diagnostic = projected_stationarity(entry["head"], x, y, matrices[seed].get(method),
+                        entry["selection"]["radius"], entry["selection"]["lambda"], device)
+                    if not np.isclose(diagnostic["objective"], entry["selection"]["objective"], rtol=1e-8, atol=1e-10):
+                        raise ValueError("Independent stationarity objective differs from the fitted objective")
+                    stationarity.append({"iteration_limit": budget, "seed": seed, "method": method,
+                                         "raw_parameter_gradient_max": entry["selection"]["gradient_max"], **diagnostic})
                 old = baseline_selected[key]
                 if candidate_key(old) == candidate_key(entry["selection"]):
                     fixed[key] = entry["selection"]
@@ -239,6 +330,7 @@ def execute_convergence(config, run, device, reference):
             _write_rows(run.path / "results/selection_history.csv", selected_history)
             _write_rows(run.path / "results/fixed_reference_deltas.csv", fixed_deltas)
             _write_rows(run.path / "results/selection_changes.csv", selection_changes)
+            _write_rows(run.path / "results/projected_gradients.csv", stationarity)
         for row in records:
             candidate_deltas.append(_comparison(row, previous_grid.get(candidate_key(row)), budget, previous_budget))
         _write_rows(run.path / "results/candidate_deltas.csv", candidate_deltas)
@@ -251,14 +343,20 @@ def execute_convergence(config, run, device, reference):
         previous_fixed, previous_selected = fixed, selected
         previous_grid = {candidate_key(row): row for row in records}
         previous_budget = budget
+        new_selected[budget] = copy.deepcopy(selected)
     _check_snapshot(run)
     for name, expected in reference["hashes"].items():
         if digest_file(reference["path"] / name) != expected:
             raise ValueError("Reference artifacts changed during convergence check")
+    if history:
+        for name, expected in history["hashes"].items():
+            if digest_file(history["path"] / name) != expected:
+                raise ValueError("History artifacts changed during convergence check")
     summary = {"kind": "classifier_convergence", "complete": True, "phase": "complete",
                "reference_run": reference["id"], "manifest_fingerprint": reference["summary"]["manifest_fingerprint"],
                "weights_sha256": reference["summary"]["weights_sha256"], "baseline_iteration_limit": baseline_budget,
-               "iteration_limits": reference["limits"], "seeds": seeds, "feature_caches_reused": 2 * len(seeds),
+               "iteration_limits": reference["limits"], "history_run": history["id"] if history else None,
+               "seeds": seeds, "feature_caches_reused": 2 * len(seeds),
                "features_extracted": False, "backbone_loaded": False, "test_evaluated": False,
                "splits_used": ["train", "val"],
                "budgets": budget_summaries,
@@ -266,16 +364,25 @@ def execute_convergence(config, run, device, reference):
                "outputs": ["results/validation_grid_*.csv", "results/fixed_reference_heads.csv",
                            "results/fixed_reference_deltas.csv", "results/selection_history.csv",
                            "results/selection_changes.csv", "results/candidate_deltas.csv", "results/budget_*/seed_*/heads/*.npz"]}
-    run.result(summary)
+    if finalization_policy is not None:
+        from .finalization import finish_finalization
+        summary["outputs"] += ["results/projected_gradients.csv", "results/finalization_checks.csv",
+                               "artifacts/finalization_decision.json"]
+        run.result({**summary, "complete": False, "phase": "finalization_decision", "diagnostics_complete": True})
+        summary = finish_finalization(config, run, device, reference, new_selected, stationarity,
+                                      finalization_policy, summary)
+    else:
+        run.result(summary)
     return summary
 
 
-def run_convergence(config, run, device, reference_id, iteration_limits):
+def run_convergence(config, run, device, reference_id, iteration_limits, history_id=None, finalization_policy=None):
     if not os.environ.get("SLURM_JOB_ID"):
         raise RuntimeError("수렴 점검은 sbatch slurm_script/submit_convergence.sh로 제출하세요.")
     from .environment import validate_environment
     validate_environment(config)
     reference = prepare_reference(config, reference_id, iteration_limits)
+    history = prepare_history(config, reference, history_id) if history_id else None
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     import torch
     if device.startswith("cuda") and not torch.cuda.is_available():
@@ -290,4 +397,4 @@ def run_convergence(config, run, device, reference_id, iteration_limits):
         raise ValueError("Reference and convergence PyTorch versions differ")
     if device.startswith("cuda") and original["device"] != torch.cuda.get_device_name(device):
         raise ValueError("Reference and convergence GPU models differ")
-    return execute_convergence(config, run, device, reference)
+    return execute_convergence(config, run, device, reference, history, finalization_policy)

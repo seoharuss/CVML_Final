@@ -78,6 +78,11 @@ def export_runs(config, run_ids=None, export_all=False):
     tag = utc_now().replace(":", "").replace("-", "").replace("+", "_")
     stages = {record["stage"] for record in records if record["run_id"] in selected}
     prefix = "convergence" if "check-convergence" in stages else "experiment" if "run-experiment" in stages else "preparation"
+    for run_id in selected:
+        summary_path = root / run_id / "results/summary.json"
+        if summary_path.is_file() and json.loads(summary_path.read_text()).get("finalization_status") == "evaluated":
+            prefix = "final_evaluation"
+            break
     destination = exports / f"{prefix}_{tag}_{uuid.uuid4().hex[:6]}.tar.gz"
     partial = destination.with_name(destination.name + ".part")
     with tarfile.open(partial, "w:gz") as archive:

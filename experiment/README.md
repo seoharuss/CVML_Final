@@ -130,31 +130,45 @@ DINO 소스 commit은 `e1277af2ba9496fbadf7aec6eba56e8d882d1e35`다. source와 �
 
 개발 검증은 `r-self2`에서 작은 임시 입력으로 수행한다. `PYTHONDONTWRITEBYTECODE=1 python -B -m unittest discover -s tests`는 결과를 터미널에 출력한다. `scripts/check_local.py`는 별도 기록이 필요할 때 사용하는 도구로 `validation/`에 로그를 남긴다. 검토용 임시 로그·파일·캐시는 검토가 끝나면 삭제한다. CPU fixture 통과는 실제 B200 본 실험의 완료·성능을 뜻하지 않는다.
 
-## 분류기 수렴 점검
+## 분류기 수렴 점검과 조건부 최종 평가
 
 ```bash
 mkdir -p slurm_log
 sbatch slurm_script/submit_convergence.sh
 ```
 
-이 작업은 기존 실행 `20261211T041419583389Z_run-experiment_67c385`의 **250회 기록과 500회·1,000회 학습 결과를 비교**한다. 상단에 r-self2, GPU 1장, CPU 8개, 메모리 16G, 시간 상한 1시간이 명시된 별도 작업스크립트다. 기존 `submit.sh`는 본 실험용으로 유지한다.
+기존 250회 기준 실행 `20261211T041419583389Z_run-experiment_67c385`와 500·1,000회 진단 `20261211T053051266737Z_check-convergence_06848c`를 이어받아 **2,000회·4,000회를 한 차례 추가 점검**한다. 기존 스크립트의 상단 자원은 r-self2, GPU 1장, CPU 8개, 메모리 16G, 시간 상한 1시간이다. `submit.sh`는 원래 250회 기준 실험용으로 유지한다.
 
-분할·seed·이미지와 배경·특징·노름/규제 grid·초기값·FP64 L-BFGS·허용 오차를 고정한다. train/val 특징 캐시 6개를 기록된 SHA256으로 검사하고 읽기 전용으로 연다. 캐시가 없거나 달라지면 재추출 없이 중단한다. Backbone은 불러오지 않고, 기존 공분산과 회전 행렬을 그대로 재사용한다.
+분할·3개 seed·배경·특징·노름/규제 grid·초기값·FP64 L-BFGS·허용 오차를 고정한다. train/val 특징 캐시 6개를 SHA256으로 검증하고 읽기 전용으로 재사용한다. Backbone은 불러오지 않으며 캐시가 없거나 달라지면 재추출 없이 중단한다. 공분산·회전 행렬도 기존 값을 사용한다.
 
-각 반복 상한은 같은 초기값에서 다시 학습한다. 저장된 head에서 warm start하지 않는다. 500회·1,000회마다 원래 90개 후보 탐색과 선택 규칙을 반복하고, 기존 선택 head 18개도 원래 노름·규제 계수를 고정해 다시 학습한다. 새 탐색에서 선택되는 노름이 달라져도 기존 설정의 수렴을 직접 비교할 수 있다.
+새 반복 상한마다 동일 초기값에서 원래 90개 후보를 다시 학습·선택한다. 기존 선택 head 18개의 설정을 고정한 비교도 남긴다. 이전 500·1,000회 기록을 복사해 250→500→1,000→2,000→4,000회 변화를 이어서 볼 수 있다. 이전 예산을 다시 학습하거나 저장된 head에서 warm start하지 않는다. 기준 config는 유지하고 실제 예산은 CLI와 `convergence_plan.json`, `resolved_experiment_<상한>.json`에 저장한다.
 
-이번 작업은 **train/val만 사용하며 test 특징을 읽거나 성능을 다시 평가하지 않는다.** 기존 test 점수를 설정 선택·수렴 판정에 사용하지 않는다. `config.json`은 기준 실험과 동일하고 실제 반복 상한은 CLI 인자, `artifacts/convergence_plan.json`, `artifacts/resolved_experiment_<상한>.json`에 별도로 보존한다.
+자유 방향 벡터를 정규화해 W를 만드는 매개화에서는 벡터 길이에 따라 raw gradient 크기가 달라질 수 있다. 기존 raw gradient와 함께 **클래스 중심화·고정 노름 제약을 반영한 실제 W/b의 projected gradient**를 추가 기록한다. 이 검사는 optimizer·학습 목적을 바꾸지 않는다.
+
+**2,000회와 4,000회에서 선택한 18개 head 모두** 다음 사전 기준을 통과한 경우에만 4,000회 예산과 head를 최종 확정한다.
+
+| 검사 | 통과 조건 |
+|---|---|
+| 선택 설정 | seed/방법별 노름·규제 계수 동일 |
+| 학습 목적값 | 절대 변화 ≤ `1e-7 + 0.001 × 이전 목적값 절댓값` |
+| 검증 점수 | 절대 변화 ≤ `0.001` (원본/배경 품종 평균 정확도 평균의 0.1%p) |
+| 제약을 반영한 gradient | W 접공간 gradient와 중심화된 bias gradient의 최대 절댓값 ≤ `1e-5` |
+
+이는 고정 허용 오차 아래의 실용적인 안정성 검사이며 전역 최적해의 증명은 아니다. raw gradient의 기존 solver 기준은 `1e-7`로 별도 보고한다. 반복 상한 도달 여부 하나만으로 통과·실패를 정하지 않는다.
+
+통과하면 **전체 seed·6개 방법의 head 18개와 해시를 `final_selection_lock.json`에 먼저 저장**하고, 기존 test 특징 캐시 3개로 최종 재평가한다. train/val만으로 결정한 공통 예산 4,000회를 사용하며 test를 보고 예산·head를 바꾸지 않는다. 하나라도 안정성 검사를 통과하지 못하면 test 평가를 보류하고 `parameterization_termination_review.json`을 남긴다. 추가 반복이나 자동 재제출은 하지 않는다.
 
 | 결과 파일 | 내용 |
 |---|---|
-| `validation_grid_250.csv`, `_500.csv`, `_1000.csv` | 기준 기록과 각 상한의 전체 후보 결과 |
-| `fixed_reference_heads.csv` | 기존 선택 18개 설정을 고정한 목적값·gradient·검증 성능 |
-| `fixed_reference_deltas.csv` | 같은 설정에서 이전 반복 상한 대비 변화 |
-| `selection_history.csv`, `selection_changes.csv` | 재탐색 후 선택한 노름·규제 계수와 성능 변화 |
-| `candidate_deltas.csv` | 동일 후보의 상한별 변화; 공유 노름이 달라 비교할 수 없는 항목은 표시 |
-| `budget_*/seed_*/heads/*.npz` | 각 상한에서 새로 선택한 head |
-| `summary.json` | 상한 도달 수·gradient 기준 초과 수·선택 변경 수 |
+| `validation_grid_250/500/1000/2000/4000.csv` | 예산별 전체 후보 결과 |
+| `fixed_reference_heads.csv`, `fixed_reference_deltas.csv` | 기존 18개 설정의 목적값·raw gradient·검증 성능과 변화 |
+| `selection_history.csv`, `selection_changes.csv`, `candidate_deltas.csv` | 재탐색의 설정 선택·동일 후보 변화 |
+| `projected_gradients.csv` | 새 두 예산에서 선택한 head의 제약을 반영한 gradient |
+| `finalization_checks.csv`, `artifacts/finalization_decision.json` | head별 사전 기준 통과 여부와 test 진행 결정 |
+| `artifacts/final_selection_lock.json` | 통과 시 최종 예산·18개 head 경로·SHA256 |
+| `results/final_test/` | 통과 시 최종 지표·짝 비교·품종별/사진별 결과·예측 CSV |
+| `parameterization_termination_review.json` | 미통과 시 매개화·종료 조건 점검 기록 |
 
-`objective_delta`는 현재 목적값에서 이전 목적값을 뺀 값이며 감소가 개선이다. 검증 점수는 원본·배경 교체의 품종 평균 정확도 평균이고 CSV 단위는 0~1이다. gradient는 기존 구현과 동일한 방향 매개변수·bias의 최대 절댓값이다. 목적값·gradient·검증 성능·설정 선택을 함께 살피며, 검증 정확도가 같거나 1,000회에 도달했다는 사실만으로 수렴을 확정하지 않는다.
+`objective_delta`는 현재 값에서 이전 값을 뺀 값이다. 같은 노름·규제 계수에서 감소가 개선이며, 설정이 다른 목적값은 직접 비교하지 않는다. 정확도 CSV 단위는 0~1이다. 새 최종 테스트 결과에는 `head_max_iter=4000`과 `result_role=final_test`가 명시된다. **기존 +0.160%p는 250회 실험 수치이며 최종 결과로 옮겨 쓰지 않는다.**
 
-종료하면 `exports/convergence_*.tar.gz`와 `.sha256`을 만든다. `export --all`이므로 이전 본 실험의 비교 기록도 함께 포함한다. 압축 안의 기존 test CSV는 이전 실행의 사본이며 이번 수렴 점검의 새 test 결과가 아니다. 특징 원본·데이터·토큰은 내보내지 않는다.
+종료 시 최종 test까지 완료하면 `exports/final_evaluation_*.tar.gz`, 안정성 미통과로 진단만 완료하면 `exports/convergence_*.tar.gz`와 각각의 `.sha256`을 만든다. `export --all`이므로 이전 준비·실험 기록도 포함한다. 원본 데이터·DINO 가중치·특징 캐시·토큰은 포함하지 않는다. 기존 run/exports는 덮어쓰지 않는다.
